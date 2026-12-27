@@ -18,9 +18,17 @@ export interface BrowserHandle {
   can: Accessor<readonly Op[]>;
   /** Entries in display order, after the type filter. */
   shown: Accessor<Entry[]>;
-  /** The selected entry, when it is in `shown`. */
+  /** The one selected entry when exactly one is selected, else undefined. */
   selected: Accessor<Entry | undefined>;
+  /**
+   * The picked entries in display order, else the cursor entry when it is shown and wasn't toggled
+   * off, else none.
+   */
+  selection: Accessor<Entry[]>;
+  /** Selects only `path` and moves the cursor there. */
   select: (path: string | null) => void;
+  /** Picks exactly `paths`, leaving the cursor. Used after a batch. */
+  setSelection: (paths: string[]) => void;
   view: Accessor<View>;
   /** The `.browser` section: the drop target. */
   root: HTMLElement;
@@ -32,7 +40,7 @@ export interface BrowserHandle {
 export interface RowSlot {
   /** Buttons for the list view's trailing actions column. */
   actions?: (entry: Entry) => JSX.Element;
-  /** A right-click (or long press) on a row or tile. The row is selected first. */
+  /** A right-click or long press on a row or tile, selected first, alone unless it is one of several selected. */
   contextMenu?: (entry: Entry, x: number, y: number) => void;
   /** True while this entry's name is being edited inline in the list view. */
   editing?: (path: string) => boolean;

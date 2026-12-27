@@ -1,11 +1,13 @@
-import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { fireEvent, render, screen, within } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listings } from '../api/cache';
 import type { Entry, Listing, Op } from '../api/types';
 import { Browser } from '../browser';
 import { setView } from '../browser/order';
-import { selection } from '../browser/selection';
+import { browserHandle } from '../browser/hooks';
+import { selection, setPicked } from '../browser/selection';
+import { sizes } from '../browser/sizes';
 import { entry, fakeLayout, go, INFO, listing, press, resetAll, settle, stubServer } from '../browser/testutil';
 import { ToastHost } from '../lib/toast';
 import { browseUrl, navigate } from '../app/router';
@@ -57,7 +59,15 @@ function server(initial: Entry[], opts: ServerOptions = {}) {
     uploadExpiry: opts.uploadExpiry ?? 86400,
   };
   // `info` is read on every request, so a test can change it to stand for a restarted server.
-  const state = { info, entries: [...initial], fail: null as null | { status: number; error: string; message: string } };
+  const state = {
+    info,
+    entries: [...initial],
+    fail: null as null | { status: number; error: string; message: string },
+    /** Deletes of these paths are refused with this 409 message. */
+    refuse: {} as Record<string, string>,
+    /** While set, a delete waits for it before it answers. */
+    gate: null as null | Promise<void>,
+  };
   const lists: Record<string, Listing> = {};
   const sync = () => (lists[D] = listing(D, state.entries, opts.can ?? ALL_OPS));
   sync();
@@ -96,6 +106,8 @@ function server(initial: Entry[], opts: ServerOptions = {}) {
       return json(e);
     }
     if (url.endsWith('/delete')) {
+      await state.gate;
+      if (state.refuse[target]) return json({ error: 'conflict', message: state.refuse[target] }, 409);
       state.entries = state.entries.filter((e) => e.path !== target);
       return json({ ok: true });
     }
@@ -1013,5 +1025,425 @@ describe('repeated upload errors', () => {
     await settle();
     expect(toasts().filter((t) => t?.includes('mkdir is not allowed'))).toHaveLength(1);
     expect(screen.getByRole('region', { name: 'Uploads' }).querySelectorAll('[data-status=failed]')).toHaveLength(3);
+  });
+});
+
+// ---- several at once ----
+
+const selectedRows = (c: HTMLElement) =>
+  [...c.querySelectorAll('[role=option][aria-selected=true]')].map((r) => r.getAttribute('data-path'));
+const pick = (...paths: string[]) => {
+  setPicked(paths);
+  flush();
+};
+const rightClick = (c: HTMLElement, p: string) => {
+  fireEvent.contextMenu(c.querySelector(`[data-path="${p}"]`)!);
+  flush();
+};
+const click = (el: Element) => {
+  fireEvent.click(el);
+  flush();
+};
+const listCalls = (fn: { mock: { calls: unknown[][] } }) => fn.mock.calls.filter((c) => String(c[0]).startsWith('/__serv/api/list')).length;
+const THREE = ['/d/a.txt', '/d/b.txt', '/d/sub/'];
+const many = (n: number) => Array.from({ length: n }, (_, i) => entry(D, `f${String(i).padStart(3, '0')}.txt`, 'text', { size: 1 }));
+/** Holds every delete until the returned function runs. */
+const hold = (state: { gate: Promise<void> | null }) => {
+  let release!: () => void;
+  state.gate = new Promise<void>((r) => (release = r));
+  return release;
+};
+const pastTheDelay = async () => {
+  await new Promise((r) => setTimeout(r, 450));
+  flush();
+};
+
+describe('batch delete', () => {
+  it('asks once, sends one request per entry, refreshes once and selects a neighbour', async () => {
+    const { container, writes, fn } = await mount();
+    pick(...THREE);
+    press('Delete');
+    await settle();
+    const d = screen.getByRole('alertdialog', { name: 'Delete 3 items' });
+    expect(d).toHaveTextContent('Delete 3 items permanently?');
+    expect(d).toHaveTextContent("This can't be undone.");
+    expect([...d.querySelectorAll('.dl-nm')].map((x) => x.textContent)).toEqual(['sub', 'a.txt', 'b.txt']);
+    // 10 + 20 bytes of files and the folder's 5 MB and 12 files.
+    expect(d.querySelector('.dl-total')).toHaveTextContent('5.0 MB · 14 files');
+    const before = listCalls(fn);
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    expect(writes.map((w) => w.body)).toEqual([
+      { path: '/d/sub/', recursive: true },
+      { path: '/d/a.txt', recursive: false },
+      { path: '/d/b.txt', recursive: false },
+    ]);
+    expect(listCalls(fn) - before).toBe(1);
+    expect(toasts().some((t) => t?.includes('Deleted 3 items'))).toBe(true);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(container.querySelector('.scrim')).toBeNull();
+    expect(selectedRows(container)).toEqual(['/d/c.txt']);
+    expect(browserHandle()!.selection().map((e) => e.path)).toEqual(['/d/c.txt']);
+  });
+
+  it('says the trash when it is on, and every request says so too', async () => {
+    const { writes } = await mount(files(), { trashExpiry: 30 * 86400 });
+    pick(...THREE);
+    press('Backspace', { metaKey: true });
+    await settle();
+    const d = screen.getByRole('alertdialog');
+    expect(d).toHaveTextContent('Delete 3 items?');
+    expect(d).toHaveTextContent('They go to the trash.');
+    click(screen.getByRole('button', { name: 'Move to trash' }));
+    await settle();
+    expect(writes).toHaveLength(3);
+    expect(writes.every((w) => w.body.trash === true)).toBe(true);
+  });
+
+  it('reports what failed and leaves it selected', async () => {
+    const { container, state, writes } = await mount();
+    state.refuse['/d/b.txt'] = 'the file is busy';
+    pick(...THREE);
+    press('Delete');
+    await settle();
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    expect(writes).toHaveLength(3);
+    const report = screen.getByRole('alertdialog', { name: 'Deleted 2 of 3' });
+    expect(report.querySelector('.dl-fails')).toHaveTextContent('b.txt' + 'the file is busy');
+    expect(report).toHaveTextContent('It is still selected.');
+    expect(report).not.toHaveTextContent('not run');
+    expect(selectedRows(container)).toEqual(['/d/b.txt']);
+    expect(toasts().some((t) => t?.includes('Deleted 2 '))).toBe(false);
+    press('Escape');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(selectedRows(container)).toEqual(['/d/b.txt']);
+  });
+
+  it.each([
+    { gone: ['/d/b.txt'], says: false, left: ['/d/c.txt'] },
+    { gone: ['/d/a.txt'], says: true, left: ['/d/b.txt'] },
+  ])('says they are still selected only when some are ($gone left the folder)', async ({ gone, says, left }) => {
+    const { container, state } = await mount();
+    const release = hold(state);
+    state.refuse['/d/b.txt'] = 'no such file';
+    if (says) state.refuse['/d/a.txt'] = 'no such file';
+    pick('/d/a.txt', '/d/b.txt');
+    press('Delete');
+    await settle();
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    // Removed by someone else while the batch ran.
+    state.entries = state.entries.filter((e) => !gone.includes(e.path));
+    release();
+    await settle();
+    const report = screen.getByRole('alertdialog', { name: /^Deleted / });
+    if (says) expect(report).toHaveTextContent('still selected');
+    else expect(report).not.toHaveTextContent('still selected');
+    expect(selectedRows(container)).toEqual(left);
+  });
+
+  it('a trash refusal rechecks the server, so the next dialog says it is permanent', async () => {
+    const { state } = await mount(files(), { trashExpiry: 86400 });
+    state.refuse['/d/a.txt'] = 'the trash is off';
+    pick('/d/a.txt', '/d/b.txt');
+    press('Delete');
+    await settle();
+    state.info.trashExpiry = null;
+    click(screen.getByRole('button', { name: 'Move to trash' }));
+    await settle();
+    click(screen.getByRole('button', { name: 'Close' }));
+    pick('/d/a.txt', '/d/c.txt');
+    press('Delete');
+    await settle();
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('permanently?');
+  });
+
+  it('shows progress after a moment, and Stop leaves what never started selected', async () => {
+    const { container, state, writes } = await mount(many(7));
+    const release = hold(state);
+    press('a', { ctrlKey: true });
+    press('Delete');
+    await settle();
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    // Too soon to show anything, but the page is already held.
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(container.querySelector('.scrim [data-quiet]')).not.toBeNull();
+    press('Escape');
+    press('j');
+    press('Delete');
+    // Tab can still reach a button behind the scrim.
+    click(within(screen.getByRole('toolbar', { name: 'Selection' })).getByRole('button', { name: 'Delete' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(selectedRows(container)).toHaveLength(7);
+    await pastTheDelay();
+    const progress = screen.getByRole('dialog', { name: 'Deleting 0 of 7…' });
+    press('Escape');
+    fireEvent.mouseDown(progress.parentElement!);
+    flush();
+    expect(progress).toBeInTheDocument();
+    expect(writes).toHaveLength(4);
+    click(screen.getByRole('button', { name: 'Stop' }));
+    expect(screen.getByRole('button', { name: 'Stopping…' })).toBeDisabled();
+    release();
+    await settle();
+    expect(writes).toHaveLength(4);
+    const report = screen.getByRole('alertdialog', { name: 'Deleted 4 of 7' });
+    expect(report).toHaveTextContent('3 not run');
+    expect(report).toHaveTextContent('They are still selected.');
+    expect(report.querySelector('.dl-fails')).toBeNull();
+    expect(selectedRows(container)).toEqual(['/d/f004.txt', '/d/f005.txt', '/d/f006.txt']);
+  });
+
+  it('claims no selection when the folder changed while it ran', async () => {
+    const { state } = await mount();
+    const release = hold(state);
+    state.refuse['/d/a.txt'] = 'no';
+    pick('/d/a.txt', '/d/b.txt');
+    press('Delete');
+    await settle();
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    go('/');
+    await settle();
+    release();
+    await settle();
+    const report = screen.getByRole('alertdialog', { name: 'Deleted 1 of 2' });
+    expect(report).not.toHaveTextContent('still selected');
+  });
+
+  it('names 100 entries, then counts the rest', async () => {
+    await mount(many(103));
+    press('a', { ctrlKey: true });
+    press('Delete');
+    await settle();
+    const d = screen.getByRole('alertdialog', { name: 'Delete 103 items' });
+    expect(d.querySelectorAll('.dl-nm')).toHaveLength(100);
+    expect(d.querySelector('.dl-more')).toHaveTextContent('and 3 more');
+    expect(d.querySelector('.dl-total')).toHaveTextContent('103 B · 103 files');
+  });
+
+  it('asks for no folder size past 50 folders, and gives a lower bound', async () => {
+    const dirs = Array.from({ length: 51 }, (_, i) => entry(D, `d${i}`, 'directory'));
+    const { fn } = await mount([...dirs, entry(D, 'a.txt', 'text', { size: 10 })]);
+    const asked = () => fn.mock.calls.filter((c) => String(c[0]).startsWith('/__serv/api/size')).length;
+    press('a', { ctrlKey: true });
+    await settle();
+    const before = asked();
+    press('Delete');
+    await settle();
+    expect(asked()).toBe(before);
+    expect(screen.getByRole('alertdialog').querySelector('.dl-total')).toHaveTextContent('≥ 10 B');
+    expect(screen.getByRole('button', { name: 'Delete permanently' })).not.toBeDisabled();
+  });
+
+  it('F2 does nothing with two selected', async () => {
+    const { container } = await mount();
+    pick('/d/a.txt', '/d/b.txt');
+    press('F2');
+    expect(container.querySelector('.ren')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+describe("a row's own buttons", () => {
+  const ALL = ['/d/a.txt', '/d/b.txt', '/d/c.txt'];
+  const button = (c: HTMLElement, p: string, label: string) =>
+    c.querySelector(`[data-path="${p}"] [aria-label=${label}]`)!;
+  /** A whole press, as a pointer of this type sends it. */
+  const tap = (el: Element, pointerType: 'mouse' | 'touch') => {
+    fireEvent.pointerDown(el, { pointerType, pointerId: 1 });
+    fireEvent.pointerUp(el, { pointerType, pointerId: 1 });
+    click(el);
+  };
+
+  it.each(['mouse', 'touch'] as const)('leave the selection alone when pressed with a %s', async (pointer) => {
+    const { container } = await mount();
+    pick(...ALL);
+    for (const label of ['Delete', 'Move']) {
+      tap(button(container, '/d/c.txt', label), pointer);
+      await settle();
+      expect(selectedRows(container)).toEqual(ALL);
+      press('Escape');
+    }
+    tap(button(container, '/d/c.txt', 'Rename'), pointer);
+    expect(selectedRows(container)).toEqual(ALL);
+  });
+
+  it('take no long press', async () => {
+    const { container } = await mount();
+    pick('/d/a.txt', '/d/b.txt');
+    const del = button(container, '/d/c.txt', 'Delete');
+    vi.useFakeTimers();
+    fireEvent.pointerDown(del, { pointerType: 'touch', pointerId: 1, clientX: 5, clientY: 5 });
+    vi.advanceTimersByTime(600);
+    flush();
+    // Android's own event for a held finger.
+    fireEvent.contextMenu(del, { clientX: 5, clientY: 5 });
+    flush();
+    vi.useRealTimers();
+    expect(selectedRows(container)).toEqual(['/d/a.txt', '/d/b.txt']);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('still close an open menu', async () => {
+    const { container } = await mount();
+    rightClick(container, '/d/a.txt');
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    tap(button(container, '/d/c.txt', 'Rename'), 'mouse');
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('deleting one keeps the other picked entries selected', async () => {
+    const { container, writes } = await mount();
+    pick(...ALL);
+    click(button(container, '/d/c.txt', 'Delete'));
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    expect(writes.map((w) => w.body.path)).toEqual(['/d/c.txt']);
+    expect(selectedRows(container)).toEqual(['/d/a.txt', '/d/b.txt']);
+  });
+
+  it('deleting an unselected entry keeps the one selected', async () => {
+    const { container } = await mount();
+    press('j');
+    press('j');
+    click(button(container, '/d/c.txt', 'Delete'));
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+    expect(selectedRows(container)).toEqual(['/d/a.txt']);
+  });
+
+  it.each([
+    ['a picked entry keeps the rest, and the new name', '/d/c.txt', ['/d/a.txt', '/d/b.txt', '/d/z.txt']],
+    ['another entry keeps the picked ones', '/d/sub/', ALL],
+  ])('renaming %s', async (_, path, left) => {
+    const { container } = await mount();
+    pick(...ALL);
+    click(button(container, path, 'Rename'));
+    const input = container.querySelector('.ren input') as HTMLInputElement;
+    input.value = path.endsWith('/') ? 'other' : 'z.txt';
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await settle();
+    expect(selectedRows(container)).toEqual(left);
+  });
+});
+
+describe('what a delete makes stale', () => {
+  const sizeCalls = (fn: { mock: { calls: unknown[][] } }, p: string) =>
+    fn.mock.calls.filter((c) => String(c[0]) === `/__serv/api/size?path=${p}`).length;
+  const confirm = async () => {
+    await settle();
+    click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await settle();
+  };
+
+  it.each([
+    ['one entry', ['/d/sub/']],
+    ['several entries', ['/d/sub/', '/d/a.txt']],
+  ])("forgets the sizes of the folder, the ones above it and the deleted ones, for %s", async (_, paths) => {
+    const forget = vi.spyOn(sizes, 'forget');
+    const { fn } = await mount();
+    pick(...paths);
+    press('Delete');
+    await settle();
+    // The dialog asks for the folder's size itself.
+    const asked = sizeCalls(fn, '/d/sub/');
+    await confirm();
+    expect(forget).toHaveBeenCalledOnce();
+    expect([...forget.mock.calls[0][0]].sort()).toEqual(['/', '/d/', '/d/sub/']);
+    // Its row was gone by then, so the folder that no longer exists isn't measured again.
+    expect(sizeCalls(fn, '/d/sub/')).toBe(asked);
+  });
+
+  it.each([
+    ['one folder', ['/d/sub/']],
+    ['a folder among several', ['/d/sub/', '/d/a.txt']],
+  ])('drops the listings and measures again when %s fails partway', async (_, paths) => {
+    const { state, fn } = await mount();
+    state.refuse['/d/sub/'] = 'a file is busy';
+    listings.set('/d/sub/', false, listing('/d/sub/', []));
+    pick(...paths);
+    press('Delete');
+    await settle();
+    const asked = sizeCalls(fn, '/d/sub/');
+    await confirm();
+    expect(listings.get('/d/sub/')).toBeUndefined();
+    expect(sizeCalls(fn, '/d/sub/')).toBe(asked + 1);
+  });
+
+  it('keeps the other listings when only files were tried', async () => {
+    await mount();
+    listings.set('/d/sub/', false, listing('/d/sub/', []));
+    pick('/d/a.txt', '/d/b.txt');
+    press('Delete');
+    await confirm();
+    expect(listings.get('/d/sub/')).toBeDefined();
+  });
+});
+
+describe('batch menu', () => {
+  const items = () => screen.getAllByRole('menuitem').map((b) => b.textContent);
+
+  it('lists the batch actions on one of several selected entries', async () => {
+    const { container } = await mount();
+    pick(...THREE);
+    rightClick(container, '/d/a.txt');
+    const menu = screen.getByRole('menu', { name: 'Actions for 3 items' });
+    expect(items()).toEqual([
+      'Zip.zip',
+      'Tar.tar',
+      'Gzipped tar.tar.gz',
+      'curl.zip',
+      'curl.tar',
+      'curl.tar.gz',
+      'wgetrecursive',
+      'Move to…Shift+M',
+      'DeleteDel',
+    ]);
+    expect([...menu.querySelectorAll('.mhead')].map((h) => h.textContent)).toEqual(['Download', 'Copy command']);
+    expect(menu.querySelector('.msep')!.nextElementSibling).toHaveTextContent('Delete');
+    expect(selectedRows(container)).toEqual(['/d/sub/', '/d/a.txt', '/d/b.txt']);
+    click(screen.getByRole('menuitem', { name: /^Delete/ }));
+    await settle();
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.getByRole('alertdialog', { name: 'Delete 3 items' })).toBeInTheDocument();
+  });
+
+  it('opens the move dialog from the menu and from the bar', async () => {
+    const { container } = await mount();
+    pick(...THREE);
+    rightClick(container, '/d/a.txt');
+    click(screen.getByRole('menuitem', { name: /^Move to/ }));
+    await settle();
+    expect(screen.getByRole('dialog', { name: 'Move 3 items' })).toBeInTheDocument();
+    press('Escape');
+    click(within(screen.getByRole('toolbar', { name: 'Selection' })).getByRole('button', { name: 'Move to…' }));
+    await settle();
+    expect(screen.getByRole('dialog', { name: 'Move 3 items' })).toBeInTheDocument();
+  });
+
+  it("shows the entry's own menu outside the selection, and selects it alone", async () => {
+    const { container } = await mount();
+    pick(...THREE);
+    rightClick(container, '/d/c.txt');
+    expect(screen.getByRole('menu', { name: 'Actions for c.txt' })).toBeInTheDocument();
+    expect(items()).toEqual(['Open↵', 'RenameF2', 'Move to…Shift+M', 'DeleteDel']);
+    expect(selectedRows(container)).toEqual(['/d/c.txt']);
+  });
+
+  const READ_ONLY = ['Download', 'Copy command'];
+  it.each<[Op[], string[]]>([
+    [['read', 'upload'], READ_ONLY],
+    [['read', 'delete'], [...READ_ONLY, 'Move to…', 'Delete']],
+    [['read', 'rename'], [...READ_ONLY, 'Move to…']],
+    [['delete'], ['Delete']],
+  ])('with %j the bar has %j', async (can, labels) => {
+    await mount(files(), { can });
+    pick(...THREE);
+    const bar = screen.getByRole('toolbar', { name: 'Selection' });
+    expect([...bar.querySelectorAll('[data-action]')].map((b) => b.getAttribute('aria-label'))).toEqual(labels);
   });
 });

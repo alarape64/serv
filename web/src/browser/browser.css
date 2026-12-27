@@ -19,6 +19,13 @@
 .bbar .hdr-sub{flex:1;padding:0 var(--s-4);border-bottom:0}
 .bbar .bctl{padding-right:var(--s-4)}
 
+/* the selection bar, in the filter row's place while two or more entries are selected */
+.hdr-sub.selbar{align-items:center;gap:var(--s-3)}
+.sel-acts{display:flex;align-items:center;gap:var(--s-1);min-width:0}
+.sel-clear{margin-left:auto}
+/* opens rightwards: the buttons sit at the bar's start. The phone layout spans the header instead. */
+@container (min-width:641px){.selbar .menu{left:0;right:auto}}
+
 /* list */
 .browser .lg,.browser .row{display:grid;grid-template-columns:56px minmax(0,1fr) 112px 148px 132px;align-items:center;padding-right:var(--s-4)}
 .browser .lg{position:sticky;top:0;margin:0 var(--gut-r) 0 var(--gut-l);z-index:5;height:36px;background:var(--c-bg);border-bottom:1px solid var(--c-border);font-size:var(--fs-xs);font-weight:var(--fw-medium);color:var(--c-text-3)}
@@ -32,9 +39,11 @@
 .browser .row:hover .c-acts,.browser .row.sel .c-acts,.c-acts:focus-within{visibility:visible}
 .c-acts .ibtn{width:30px;height:30px}
 .vlist,.vgrid{position:relative;width:100%}
-.browser .row{position:absolute;top:0;left:var(--gut-l);right:var(--gut-r);height:var(--row-h);border-bottom:1px solid var(--c-border);cursor:default;font-size:var(--fs-md);background:transparent;transition:background var(--dur-fast);user-select:none;-webkit-user-select:none}
+.browser .row{position:absolute;top:0;left:var(--gut-l);right:var(--gut-r);height:var(--row-h);border-bottom:1px solid var(--c-border);cursor:default;font-size:var(--fs-md);background:transparent;transition:background var(--dur-fast);user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 .browser .row:hover{background:var(--c-hover)}
 .browser .row.sel{background:var(--c-accent-soft);box-shadow:inset 2px 0 0 var(--c-accent)}
+/* the cursor, shown only when it isn't the one selected entry; a drop target keeps its own outline */
+.browser .row.cur:not(.sel,.drop-to),.browser [data-multi] .row.cur:not(.drop-to){outline:1px solid var(--c-accent);outline-offset:-1px}
 .browser .row.dim .nm,.browser .row.dim .lt,.browser .row.dim .c-size,.browser .row.dim .c-mod,.browser .row.dim .c-kind,.browser .row.dim .glyph{opacity:.5}
 .c-ico{display:grid;place-items:center}
 .c-name{min-width:0;display:flex;flex-direction:column;padding-right:var(--s-3)}
@@ -61,10 +70,32 @@
 
 /* grid: virtual rows of tiles */
 .grow{position:absolute;top:0;display:grid;align-items:start}
-.tile{display:flex;flex-direction:column;gap:var(--s-2);padding:var(--s-2) var(--s-2) var(--s-3);border-radius:var(--r-lg);cursor:default;background:var(--c-surface);border:1px solid var(--c-border);transition:transform var(--dur) var(--ease),border-color var(--dur),box-shadow var(--dur);min-width:0;user-select:none;-webkit-user-select:none}
+.tile{display:flex;flex-direction:column;gap:var(--s-2);padding:var(--s-2) var(--s-2) var(--s-3);border-radius:var(--r-lg);cursor:default;background:var(--c-surface);border:1px solid var(--c-border);transition:transform var(--dur) var(--ease),border-color var(--dur),box-shadow var(--dur);min-width:0;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 .tile:hover{transform:translateY(calc(var(--lift) * -1));border-color:var(--c-border-strong);box-shadow:var(--sh-hover)}
 .tile.sel{background:var(--c-accent-soft);border-color:var(--c-accent);box-shadow:0 0 0 1px var(--c-accent)}
+/* inside the tile's border, which is already blue when the tile is selected */
+.tile.cur:not(.sel,.drop-to),[data-multi] .tile.cur:not(.drop-to){outline:1px solid var(--c-accent);outline-offset:-4px}
 .tile.dim .thumb,.tile.dim .tn{opacity:.5}
+/* The pick checkbox on a row or tile, and the list header's "select all". A row's or tile's shows on
+   hover and while anything is picked; in the list it takes the icon's place. */
+.browser .chk{position:relative;width:18px;height:18px;flex:none;display:grid;place-items:center;border:1px solid var(--c-border-strong);border-radius:4px;background:var(--c-surface);color:var(--c-accent-ink)}
+.browser .chk::after{content:"";position:absolute;inset:-7px}
+.browser .chk.on{background:var(--c-accent);border-color:var(--c-accent)}
+.browser .chk .i{width:13px;height:13px;stroke-width:3}
+.browser .chk[aria-checked=mixed]::before{content:"";width:8px;height:2px;background:currentColor}
+.browser .lg button.chk{height:18px;color:var(--c-accent-ink)}
+.browser .c-ico>*{grid-area:1/1}
+.browser .tile{position:relative}
+.browser .tile>.chk{position:absolute;top:14px;left:14px}
+.browser .row .chk,.browser .tile .chk{visibility:hidden}
+.browser [data-selecting] .chk{visibility:visible}
+.browser [data-selecting] .c-ico .glyph{visibility:hidden}
+/* not on touch, where hover sticks to the last tapped row */
+@media (hover:hover){
+  .browser .row:hover .chk,.browser .tile:hover .chk{visibility:visible}
+  .browser .row:hover .c-ico .glyph{visibility:hidden}
+}
+
 .thumb{position:relative;border-radius:var(--r-sm);overflow:hidden;background:var(--c-sunken);display:grid;place-items:center}
 .thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:transform 600ms var(--ease)}
 .thumb img.raw{object-fit:contain;padding:var(--s-2)}
@@ -114,6 +145,12 @@
   .hdr-sub{flex-direction:column;align-items:stretch;gap:0;height:auto;padding:0 var(--s-3)}
   .chips{flex:none;height:44px}
   .summary{height:32px;border-top:1px solid var(--c-border)}
+  /* two rows, as tall as the chips and the summary: the buttons, then the count */
+  .hdr-sub.selbar{flex-direction:row;flex-wrap:wrap;gap:0}
+  .sel-acts{height:44px}
+  .sel-clear{align-self:flex-start}
+  .selbar .summary{order:1;flex-basis:100%}
+  .selbar .ibtn,.selbar .btn{min-width:var(--hit);height:var(--hit)}
   .bctl .ibtn{width:var(--hit);height:var(--hit)}
   .bctl .pop{position:static}
   .bctl .menu{position:absolute;left:12px;right:12px;top:100%;margin-top:4px;min-width:0}

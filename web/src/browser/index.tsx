@@ -7,6 +7,8 @@ import type { Entry, Listing, Op } from '../api/types';
 import { browseUrl, dir, hash, mode, navigate, path, viewUrl } from '../app/router';
 import { formatSize } from '../lib/format';
 import { useShortcut } from '../lib/keys';
+import { browserActions } from './actions';
+import { registerBatchActions } from './batch';
 import { Controls, SubBar } from './Controls';
 import { Grid } from './Grid';
 import { List } from './List';
@@ -14,13 +16,28 @@ import { browserOrder, filterEntries, groupOf, setFilter, setShowHidden, showHid
 import { registerBrowser } from './hooks';
 import { findReadme } from './readme';
 import ReadmePanel from './ReadmePanel';
-import { childToward, recall, remember, select, selection } from './selection';
+import {
+  childToward,
+  clearPicked,
+  cursor,
+  cursorOff,
+  picked,
+  pickOnly,
+  prune,
+  recall,
+  remember,
+  select,
+  selectAll,
+  selectRange,
+  setPicked,
+  toggle,
+} from './selection';
+import { SelectionBar } from './SelectionBar';
 import type { ViewHandle } from './shared';
 import { Empty, Failed, Forbidden, Loading, NotFound, Unauthorized } from './States';
 import './browser.css';
 
 export { browserOrder, orderEntries } from './order';
-export { selection } from './selection';
 export { browserHandle, rowSlot, setRowSlot, type BrowserHandle, type RowSlot } from './hooks';
 
 type Load =
@@ -98,9 +115,35 @@ export function Browser() {
   const readme = createMemo(() => findReadme(entries()));
   const dirPaths = createMemo(() => new Set(entries().filter((e) => e.isDir).map((e) => e.path.replace(/\/+$/, ''))));
   const indexOf = createMemo(() => new Map(shown().map((e, i) => [e.path, i] as const)));
-  const selectedIndex = createMemo(() => {
-    const s = selection();
-    return s == null ? -1 : (indexOf().get(s) ?? -1);
+  const cursorIndex = createMemo(() => {
+    const c = cursor();
+    return c == null ? -1 : (indexOf().get(c) ?? -1);
+  });
+  const pickedPaths = createMemo(picked);
+  /** The picked entries in display order, else the cursor entry unless it was toggled off. */
+  const selection = createMemo((): Entry[] => {
+    const set = pickedPaths();
+    if (set.size) return shown().filter((e) => set.has(e.path));
+    const e = cursorOff() ? undefined : shown()[cursorIndex()];
+    return e ? [e] : [];
+  });
+  const selectedPaths = createMemo(() => new Set(selection().map((e) => e.path)));
+  // The header checkbox reports the picked set, so a plain single selection leaves it unchecked.
+  const allChecked = createMemo((): 'true' | 'false' | 'mixed' => {
+    const set = pickedPaths();
+    if (!set.size) return 'false';
+    const list = shown();
+    if (list.every((e) => set.has(e.path))) return 'true';
+    return list.some((e) => set.has(e.path)) ? 'mixed' : 'false';
+  });
+  /** The selected entry, when exactly one is. */
+  const only = () => (selection().length === 1 ? selection()[0] : undefined);
+  // What a screen reader is told. A loading listing shows nothing, which is not a change to report.
+  const announcement = createMemo((prev?: string): string => {
+    if (load().status === 'loading') return prev ?? '';
+    const n = selection().length;
+    if (n >= 2) return `${n.toLocaleString()} selected`;
+    return prev ? 'Selection cleared' : '';
   });
 
   // A filter whose kind is gone from this folder falls back to All.
@@ -115,6 +158,7 @@ export function Browser() {
   );
 
   // ---- selection memory ----
+  // A new folder starts with nothing picked: `select` empties the picked set.
   createEffect(dir, (d, prev) => {
     if (prev !== undefined && prev !== d) {
       // Going up restores the folder we came from; a new folder starts unfiltered.
@@ -132,7 +176,9 @@ export function Browser() {
     },
   );
   // `#name` selects that entry when the listing loads or the hash changes, over any remembered
-  // selection. Entries the hidden toggle or the type filter leave out are not selected.
+  // selection. Entries the hidden toggle or the type filter leave out are not selected. The same
+  // listing loading again (the hidden toggle) keeps what was picked or toggled off.
+  let lastHash: string | undefined;
   createEffect(
     () => {
       const l = load();
@@ -140,6 +186,9 @@ export function Browser() {
     },
     (k) => {
       if (k == null) return;
+      const again = k === lastHash;
+      lastHash = k;
+      if (again && (picked().size || cursorOff())) return;
       const name = hashName(hash());
       if (name == null) return;
       const i = shown().findIndex((e) => e.name === name);
@@ -157,9 +206,19 @@ export function Browser() {
       if (d != null) fromReadme = false;
     },
   );
-  // Keep the selection on screen when it moves, the order changes, or the view switches.
+  // A filter change, the hidden toggle and a refresh drop what is no longer shown from the picked set.
   createEffect(
-    () => [selectedIndex(), view(), load().status] as const,
+    () => {
+      const l = load();
+      return l.status !== 'loading' && l.dir === dir() ? shown() : null;
+    },
+    (now) => {
+      if (now) prune(now.map((e) => e.path));
+    },
+  );
+  // Keep the cursor on screen when it moves, the order changes, or the view switches.
+  createEffect(
+    () => [cursorIndex(), view(), load().status] as const,
     ([i]) => {
       if (i < 0 || fromReadme) return;
       queueMicrotask(() => handle?.scrollTo(i));
@@ -177,11 +236,41 @@ export function Browser() {
     select(dir(), e.path);
     navigate(e.isDir ? browseUrl(e.path) : viewUrl(e.path));
   };
-  const move = (delta: number) => {
-    const n = shown().length;
-    if (!n) return;
-    const cur = selectedIndex();
-    selectAt(cur < 0 ? 0 : Math.min(n - 1, Math.max(0, cur + delta)));
+  /** The index `delta` away from the cursor, or the first one when the cursor isn't shown. */
+  const step = (delta: number) => {
+    const cur = cursorIndex();
+    return cur < 0 ? 0 : Math.min(shown().length - 1, Math.max(0, cur + delta));
+  };
+  const move = (delta: number) => selectAt(step(delta));
+  const shownPaths = () => shown().map((e) => e.path);
+  const extend = (delta: number) => {
+    const e = shown()[step(delta)];
+    if (e) selectRange(shownPaths(), e.path);
+  };
+  const toggleAt = (i: number) => {
+    const e = shown()[i];
+    if (e) toggle(e.path, shown()[cursorIndex()]?.path);
+  };
+  const selectTo = (i: number) => {
+    const e = shown()[i];
+    if (e) selectRange(shownPaths(), e.path);
+  };
+  const toggleAll = () => (allChecked() === 'true' ? clearPicked() : selectAll(shownPaths()));
+  /** True when the entry is one of two or more selected, which a menu acts on together. */
+  const inSeveral = (i: number) => {
+    const e = shown()[i];
+    return !!e && selection().length > 1 && selectedPaths().has(e.path);
+  };
+  const contextSelect = (i: number) => {
+    if (!inSeveral(i)) selectAt(i);
+  };
+  const pressSelect = (i: number) => {
+    const e = shown()[i];
+    if (e && !inSeveral(i)) pickOnly(e.path);
+  };
+  const toggleCursor = () => {
+    const e = shown()[cursorIndex()];
+    if (e) toggle(e.path);
   };
   const rowStep = () => handle?.columns() ?? 1;
   const toParent = () => {
@@ -198,8 +287,15 @@ export function Browser() {
   useShortcut('ArrowUp', () => move(-rowStep()), opts);
   useShortcut('ArrowRight', () => view() === 'grid' && move(1), opts);
   useShortcut('ArrowLeft', () => view() === 'grid' && move(-1), opts);
-  useShortcut('Enter', () => open(selectedIndex()), opts);
-  useShortcut('o', () => open(selectedIndex()), opts);
+  useShortcut('shift+ArrowDown', () => extend(rowStep()), opts);
+  useShortcut('shift+ArrowUp', () => extend(-rowStep()), opts);
+  useShortcut('shift+ArrowRight', () => view() === 'grid' && extend(1), opts);
+  useShortcut('shift+ArrowLeft', () => view() === 'grid' && extend(-1), opts);
+  useShortcut(' ', toggleCursor, opts);
+  useShortcut('mod+a', () => selectAll(shownPaths()), opts);
+  useShortcut('Escape', clearPicked, opts);
+  useShortcut('Enter', () => open(cursorIndex()), opts);
+  useShortcut('o', () => open(cursorIndex()), opts);
   useShortcut('Backspace', toParent, opts);
   useShortcut('h', toParent, opts);
   useShortcut('g', () => shown().length && selectAt(0), opts);
@@ -209,6 +305,8 @@ export function Browser() {
   onSettled(() => {
     setHdr((root?.closest('.app')?.querySelector('.hdr') as HTMLElement | null) ?? null);
   });
+
+  onSettled(() => registerBatchActions(browserActions, 0));
 
   // ---- write hooks: refresh in place, and the handle the write layer reads ----
   let refreshCtrl: AbortController | undefined;
@@ -235,8 +333,10 @@ export function Browser() {
       entries,
       can,
       shown,
-      selected: () => shown()[selectedIndex()],
+      selected: only,
+      selection,
       select: (p) => select(dir(), p),
+      setSelection: setPicked,
       view,
       root,
       refresh,
@@ -245,8 +345,17 @@ export function Browser() {
 
   const viewProps = {
     entries: shown,
-    selectedIndex,
+    cursorIndex,
+    isSelected: (p: string) => selectedPaths().has(p),
+    selecting: () => pickedPaths().size > 0,
+    multiple: () => selection().length > 1,
+    allChecked,
+    toggleAll,
     select: selectAt,
+    toggle: toggleAt,
+    selectTo,
+    contextSelect,
+    pressSelect,
     open,
     bind: (h: ViewHandle) => (handle = h),
     after: () => (
@@ -267,8 +376,15 @@ export function Browser() {
     const l = load();
     return l.status === 'error' ? l.error : null;
   };
-  const sub = () => <SubBar entries={entries()} shown={shown()} filter={browserOrder().filter} />;
-  const selectedEntry = () => shown()[selectedIndex()];
+  // The selection bar takes the filter row's place, so nothing moves when it shows.
+  const sub = () => (
+    <Show
+      when={selection().length >= 2}
+      fallback={<SubBar entries={entries()} shown={shown()} filter={browserOrder().filter} />}
+    >
+      <SelectionBar dir={load().dir} entries={selection()} can={can()} />
+    </Show>
+  );
 
   return (
     <section class="browser" ref={(el) => (root = el)} aria-label="Folder" data-browser>
@@ -333,7 +449,7 @@ export function Browser() {
           <span>
             <kbd>/</kbd> search
           </span>
-          <Show when={selectedEntry()}>
+          <Show when={only()}>
             {(e) => (
               <span class="sp">
                 {e().name}
@@ -341,8 +457,14 @@ export function Browser() {
               </span>
             )}
           </Show>
+          <Show when={selection().length > 1}>
+            <span class="sp">{selection().length.toLocaleString()} selected</span>
+          </Show>
         </div>
       </Show>
+      <div class="sr" role="status">
+        {announcement()}
+      </div>
     </section>
   );
 }

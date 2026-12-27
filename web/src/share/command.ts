@@ -1,10 +1,11 @@
-// Builds the ready-to-run `curl` and `wget` commands the folder download menu copies.
+// Builds the ready-to-run `curl` and `wget` commands that the folder download menu and the
+// selection bar copy.
 // Pure: every input is an argument, except the path prefix, which comes from the page.
 
-import { downloadUrl } from '../api/client';
+import { downloadUrl, encodePath, servUrl } from '../api/client';
 import type { ArchiveFormat } from '../api/types';
 import { prefix } from '../app/prefix';
-import { browseUrl } from '../app/router';
+import { browseUrl, rawUrl } from '../app/router';
 
 export type CommandKind = 'curl-zip' | 'curl-tar' | 'curl-tar.gz' | 'wget';
 
@@ -61,24 +62,93 @@ const FORMAT: Record<Exclude<CommandKind, 'wget'>, { format: ArchiveFormat; ext:
  */
 const ACCEPT_REGEX = '^[^?]*[^/?]$|/[?]raw(&hidden=1)?$';
 
-/** The command for `kind` that downloads the folder at `opts.path`. It never holds a password. */
-export function downloadCommand(kind: CommandKind, opts: CommandOptions): string {
-  const path = opts.path.endsWith('/') ? opts.path : opts.path + '/';
-  const name = outputName(path, opts.rootName);
+const slashed = (p: string) => (p.endsWith('/') ? p : p + '/');
 
-  if (kind !== 'wget') {
-    const { format, ext } = FORMAT[kind];
-    const url = commandUrl(opts.origin + downloadUrl(path, format));
-    const user = opts.auth ? ' -u USER' : '';
-    return `curl -fL${user} -o ${shellQuote(name + ext)} ${shellQuote(url)}`;
-  }
+const curlUser = (auth: boolean) => (auth ? ' -u USER' : '');
 
-  const url = commandUrl(opts.origin + browseUrl(path) + '?raw' + (opts.hidden ? '&hidden=1' : ''));
+const wgetUser = (auth: boolean) => (auth ? ' --user=USER --ask-password' : '');
+
+/** A folder's `?raw` listing, which is what wget walks. */
+const rawListingUrl = (path: string, opts: CommandOptions) =>
+  commandUrl(opts.origin + browseUrl(path) + '?raw' + (opts.hidden ? '&hidden=1' : ''));
+
+/** wget mirroring `urls`, all of them inside the folder `path`, into a folder named after it. */
+function wgetCommand(path: string, urls: string[], opts: CommandOptions): string {
   const cutDirs = segmentCount(prefix()) + segmentCount(path);
-  const user = opts.auth ? ' --user=USER --ask-password' : '';
   return (
     `wget -r -l inf -np -nH --cut-dirs=${cutDirs} -e robots=off` +
-    ` -R 'index.html?raw*' --accept-regex ${shellQuote(ACCEPT_REGEX)}${user}` +
-    ` -P ${shellQuote(name)} ${shellQuote(url)}`
+    ` -R 'index.html?raw*' --accept-regex ${shellQuote(ACCEPT_REGEX)}${wgetUser(opts.auth)}` +
+    ` -P ${shellQuote(outputName(path, opts.rootName))} ${urls.map(shellQuote).join(' ')}`
   );
+}
+
+/**
+ * wget fetching `urls`, files of the folder `path`, into a folder named after it. Not recursive,
+ * so the links in an HTML or CSS file among them aren't followed. `-N` makes a second run replace
+ * a file rather than save it beside the first, as the mirror does.
+ */
+function wgetFilesCommand(path: string, urls: string[], opts: CommandOptions): string {
+  const dir = shellQuote(outputName(path, opts.rootName));
+  return `wget -N${wgetUser(opts.auth)} -P ${dir} ${urls.map(shellQuote).join(' ')}`;
+}
+
+/** The command for `kind` that downloads the folder at `opts.path`. It never holds a password. */
+export function downloadCommand(kind: CommandKind, opts: CommandOptions): string {
+  const path = slashed(opts.path);
+  if (kind === 'wget') return wgetCommand(path, [rawListingUrl(path, opts)], opts);
+  const { format, ext } = FORMAT[kind];
+  const url = commandUrl(opts.origin + downloadUrl(path, format));
+  const name = outputName(path, opts.rootName) + ext;
+  return `curl -fL${curlUser(opts.auth)} -o ${shellQuote(name)} ${shellQuote(url)}`;
+}
+
+/** The longest `-d` argument to write. Linux refuses one of 128 KiB or more. */
+const MAX_DATA_ARG = 64 * 1024;
+
+/** `params` joined by `&` into strings of at most `max` characters, never splitting one. */
+function joinWithin(params: readonly string[], max: number): string[] {
+  const out: string[] = [];
+  for (const p of params) {
+    const last = out.length - 1;
+    if (last >= 0 && out[last].length + 1 + p.length <= max) out[last] += '&' + p;
+    else out.push(p);
+  }
+  return out;
+}
+
+export interface SelectionCommandOptions extends CommandOptions {
+  /** Entries of the folder at `path`. */
+  entries: { name: string; isDir: boolean }[];
+}
+
+/**
+ * The command for `kind` that downloads `opts.entries` of the folder at `opts.path`. curl posts the
+ * names, over as many `-d` options as keep each argument small (curl joins them with `&`). wget has
+ * no archive to ask for, so it fetches the files and mirrors the folders, in two commands when there
+ * are both. The system still limits the length of a whole command (about 2 MiB on Linux, 1 MiB on
+ * macOS), so a very large selection doesn't run.
+ */
+export function selectionCommand(kind: CommandKind, opts: SelectionCommandOptions): string {
+  const path = slashed(opts.path);
+  if (kind === 'wget') {
+    const files = opts.entries.filter((e) => !e.isDir).map((e) => commandUrl(opts.origin + rawUrl(path + e.name)));
+    const folders = opts.entries.filter((e) => e.isDir).map((e) => rawListingUrl(path + e.name + '/', opts));
+    return [
+      ...(files.length ? [wgetFilesCommand(path, files, opts)] : []),
+      ...(folders.length ? [wgetCommand(path, folders, opts)] : []),
+    ].join(' ; ');
+  }
+  const { format, ext } = FORMAT[kind];
+  // Encoded here, so the body holds no quote or backslash for a shell to read.
+  const params = [
+    `path=${encodePath(path)}`,
+    ...(format === 'zip' ? [] : [`format=${format}`]),
+    ...opts.entries.map((e) => `name=${encodeURIComponent(e.name)}`),
+  ].map(commandUrl);
+  const data = joinWithin(params, MAX_DATA_ARG)
+    .map((body) => `-d ${shellQuote(body)}`)
+    .join(' ');
+  const name = outputName(path, opts.rootName) + ext;
+  const url = commandUrl(opts.origin + servUrl('/download'));
+  return `curl -fL${curlUser(opts.auth)} -o ${shellQuote(name)} ${data} ${shellQuote(url)}`;
 }
