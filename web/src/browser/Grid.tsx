@@ -8,6 +8,7 @@ import { browseUrl, viewUrl } from '../app/router';
 import { formatRelativeTime, formatSize } from '../lib/format';
 import { Icon, KindIcon } from '../lib/icons';
 import { createVirtualizer } from '../lib/virtual';
+import { MoreButton } from './EntryMenu';
 import { rowSlot } from './hooks';
 import { LinkTarget } from './LinkTarget';
 import {
@@ -151,6 +152,14 @@ function Tile(p: {
           </Show>
         </small>
       </div>
+      {/* last, so a screen reader reads the name first; it is placed over the thumbnail by CSS */}
+      <MoreButton
+        entry={p.entry}
+        open={(anchor) => {
+          p.props.contextSelect(p.index);
+          p.props.menu(p.index, anchor);
+        }}
+      />
     </div>
   );
 }

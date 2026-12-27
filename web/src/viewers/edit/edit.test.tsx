@@ -1,9 +1,16 @@
 import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import type { Entry } from '../../api/types';
+import { info } from '../../api/info';
+import type { Entry, Op } from '../../api/types';
 import { setPrefixForTest } from '../../app/prefix';
+import { navigate, viewUrl } from '../../app/router';
 import { theme } from '../../app/theme';
-import { entry, settle } from '../../browser/testutil';
+import { entryActions, entryContext } from '../../browser/entry';
+import { registerBrowserActions } from '../../browser/entry-actions';
+import { entry, go, INFO, listing, resetAll, settle, stubServer as stubListing } from '../../browser/testutil';
+import { ViewerFrame } from '../../viewer';
+import { dropEditRequest, requestEdit } from './mode';
 import { dismissToast, ToastHost, toastItems } from '../../lib/toast';
 import Editor from './index';
 import { PLAIN_LINES } from '../code/lines';
@@ -745,5 +752,140 @@ describe('Editor: highlighted layer', () => {
       unmount();
       expect(made.every((m) => m.disconnected)).toBe(true);
     });
+  });
+});
+
+describe('an edit asked for before the viewer opens', () => {
+  const T = '/e/';
+  const entries = () => [
+    entry(T, 'c.txt', 'text', { size: 5 }),
+    entry(T, 'd.txt', 'text', { size: 5 }),
+    entry(T, 'z.txt', 'text', { size: 5, isSymlink: true }),
+    entry(T, 'm.md', 'markdown', { size: 5 }),
+  ];
+
+  function serve(can: Op[] = ['read', 'edit']) {
+    resetAll();
+    const base = stubListing({ info: INFO, lists: { [T]: listing(T, entries(), can) } });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input), 'http://x');
+        if (!u.pathname.startsWith('/__serv/')) return new Response('hello', { headers: { ETag: '"v1"' } });
+        return base(input, init);
+      }),
+    );
+  }
+
+  async function show(name: string) {
+    go(`${T}${name}?view`);
+    const r = render(() => <ViewerFrame />);
+    await settle();
+    return r;
+  }
+  const editor = (name: string) => screen.queryByLabelText(`Edit ${name}`);
+  const opened = (name: string) => vi.waitFor(() => expect(editor(name)).not.toBeNull(), { timeout: 5000 });
+  const viewing = (c: HTMLElement) =>
+    vi.waitFor(() => expect(c.querySelector('[data-viewer="code"]')).not.toBeNull(), { timeout: 5000 });
+
+  afterEach(() => dropEditRequest());
+
+  it('opens the editor once edit is available, and only once', async () => {
+    serve();
+    requestEdit('/e/c.txt');
+    const first = await show('c.txt');
+    await opened('c.txt');
+    first.unmount();
+    const again = await show('c.txt');
+    await viewing(again.container);
+    await settle();
+    expect(editor('c.txt')).toBeNull();
+  });
+
+  it.each([
+    ['open', false],
+    ['being edited', true],
+  ])('opens the editor on a step from a file of the same kind that is %s', async (_name, editing) => {
+    serve();
+    const r = await show('c.txt');
+    await viewing(r.container);
+    await settle();
+    if (editing) {
+      requestEdit('/e/c.txt');
+      await opened('c.txt');
+    }
+    requestEdit('/e/d.txt');
+    navigate(viewUrl('/e/d.txt'));
+    await opened('d.txt');
+    await settle();
+    expect(editor('d.txt')).not.toBeNull();
+    expect(editor('c.txt')).toBeNull();
+    // Stepping back doesn't bring the old editor with it.
+    navigate(viewUrl('/e/c.txt'));
+    await viewing(r.container);
+    await settle();
+    expect(editor('c.txt')).toBeNull();
+    expect(editor('d.txt')).toBeNull();
+  });
+
+  it('is forgotten when unsaved changes refuse the step', async () => {
+    serve();
+    requestEdit('/e/c.txt');
+    const r = await show('c.txt');
+    await opened('c.txt');
+    fireEvent.input(editor('c.txt')!, { target: { value: 'changed' } });
+    await settle();
+    await info();
+    const off = registerBrowserActions();
+    flush();
+    const target = entries().find((e) => e.name === 'm.md')!;
+    const ctx = entryContext({ dir: T, can: ['read', 'edit'] }, target, 'search');
+    entryActions(ctx)
+      .find((a) => a.id === 'edit')!
+      .run(ctx);
+    off();
+    await settle();
+    expect(editor('c.txt')).not.toBeNull();
+    fireEvent.click(document.querySelector('[data-action="done"]')!);
+    await settle();
+    fireEvent.click(document.querySelector('[data-action="discard"]')!);
+    await settle();
+    // Opened later, only to be read.
+    navigate(viewUrl('/e/m.md'));
+    await vi.waitFor(() => expect(r.container.querySelector('[data-viewer="markdown"]')).not.toBeNull(), { timeout: 5000 });
+    await settle();
+    expect(editor('m.md')).toBeNull();
+  });
+
+  it('is dropped by the viewer of another file', async () => {
+    serve();
+    requestEdit('/e/c.txt');
+    const other = await show('d.txt');
+    await viewing(other.container);
+    await settle();
+    expect(editor('d.txt')).toBeNull();
+    other.unmount();
+    const r = await show('c.txt');
+    await viewing(r.container);
+    await settle();
+    expect(editor('c.txt')).toBeNull();
+  });
+
+  it.each([
+    ['a symlink', 'z.txt', ['read', 'edit']],
+    ['a folder without edit', 'c.txt', ['read']],
+  ] as [string, string, Op[]][])('waits on %s, and closing forgets it', async (_name, name, can) => {
+    serve(can);
+    requestEdit(T + name);
+    const r = await show(name);
+    await viewing(r.container);
+    await settle();
+    expect(editor(name)).toBeNull();
+    r.unmount();
+    serve();
+    const later = await show(name === 'z.txt' ? 'c.txt' : name);
+    await viewing(later.container);
+    await settle();
+    expect(screen.queryByLabelText(/^Edit (c|z)\.txt$/, { selector: 'textarea' })).toBeNull();
   });
 });

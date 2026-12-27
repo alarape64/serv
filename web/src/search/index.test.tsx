@@ -1,8 +1,15 @@
-import { fireEvent, render, screen } from '@solidjs/testing-library';
+import { fireEvent, render, screen, within } from '@solidjs/testing-library';
 import { flush } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SearchResponse, SearchResult } from '../api/types';
-import { path, syncRoute } from '../app/router';
+import type { Entry, Op, SearchResponse, SearchResult } from '../api/types';
+import { mode, path, syncRoute } from '../app/router';
+import { Browser } from '../browser';
+import { closeEntryDialog } from '../browser/EntryDialogs';
+import { browserOrder, setFilter } from '../browser/order';
+import { cursor } from '../browser/selection';
+import { entry, fakeLayout, INFO, listing, resetAll } from '../browser/testutil';
+import { dismissToast, toastItems } from '../lib/toast';
+import { WriteLayer } from '../write';
 import {
   DEBOUNCE_MS,
   HIDDEN_KEY,
@@ -454,5 +461,406 @@ describe('search filters', () => {
     await typeAndSettle('size:>1');
     expect(screen.getByRole('alert')).toBeInTheDocument();
     expect(chips()).toEqual([]);
+  });
+});
+
+describe('the menu on a result', () => {
+  const HERE = '/photos/2024/';
+  const ALL: Op[] = ['read', 'upload', 'mkdir', 'rename', 'delete', 'edit'];
+  const note = entry(HERE, 'note.txt', 'text', { size: 5, mtime: 1 });
+  const link = entry(HERE, 'link.txt', 'text', { size: 5, isSymlink: true, linkTarget: '/x.txt' });
+  const sub = entry(HERE, 'sub', 'directory');
+  const hit = (e: Entry): SearchResult => ({ ...res(e.path, [], e.isDir), kind: e.kind, size: e.size, mtime: e.mtime });
+  const elsewhere: SearchResult = { ...res('/music/far.txt'), kind: 'text', size: 5 };
+
+  let results: SearchResult[];
+  let restoreLayout: () => void;
+  let copied: string[];
+
+  beforeEach(() => {
+    resetAll();
+    closeEntryDialog();
+    for (const t of toastItems()) dismissToast(t.id);
+    restoreLayout = fakeLayout();
+    results = [hit(note), elsewhere];
+    respond = (url) => {
+      const answer: Record<string, unknown> = {
+        '/__serv/api/info': { ...INFO, writable: true },
+        '/__serv/api/list': listing(HERE, [sub, link, note], ALL),
+        '/__serv/api/size': { bytes: 0, files: 0, partial: false },
+        '/__serv/api/search': { results, truncated: false, indexing: false, filters: [] },
+      };
+      return (answer[url.pathname] ?? {}) as SearchResponse;
+    };
+    copied = [];
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText: vi.fn(async (t: string) => void copied.push(t)) } });
+  });
+  afterEach(() => {
+    closeEntryDialog();
+    vi.runOnlyPendingTimers();
+    restoreLayout();
+    vi.restoreAllMocks();
+  });
+
+  async function show(q = 'x') {
+    render(() => (
+      <div class="app">
+        <Browser />
+        <WriteLayer />
+        <SearchPalette />
+      </div>
+    ));
+    await settle();
+    await settle();
+    await openAndSearch(q);
+  }
+
+  const palette = () => screen.queryByRole('dialog', { name: 'Search' });
+  const row = (name: string) =>
+    screen.getAllByRole('option').find((o) => o.closest('.pal') && o.querySelector('b')?.textContent === name)!;
+  const menu = () => screen.queryByRole('menu', { name: /^Actions for / });
+  const labels = () => within(menu()!).getAllByRole('menuitem').map((b) => b.querySelector('.mi-l')!.textContent);
+  const item = (label: string) =>
+    within(menu()!)
+      .getAllByRole('menuitem')
+      .find((b) => b.querySelector('.mi-l')!.textContent === label)!;
+
+  function rightClick(name: string, init: MouseEventInit = {}) {
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 50, ...init });
+    row(name).dispatchEvent(ev);
+    flush();
+    return ev;
+  }
+
+  async function pick(name: string, label: string) {
+    rightClick(name);
+    fireEvent.click(item(label));
+    flush();
+    await settle();
+    await settle();
+  }
+
+  const READ = ['Open', 'Open in new tab', 'Open raw file', 'Show in folder', 'Download', 'Copy download command', 'Copy link', 'Copy path', 'Share…', 'Checksum', 'Details'];
+  const WRITE = ['Edit', 'Rename', 'Move to…', 'Copy to…', 'Duplicate', 'Delete'];
+
+  it('a right-click opens the menu of that result and makes it the active one', async () => {
+    await show();
+    const ev = rightClick('far.txt');
+    expect(ev.defaultPrevented).toBe(true);
+    expect(menu()).toHaveAttribute('aria-label', 'Actions for far.txt');
+    expect(row('far.txt')).toHaveAttribute('aria-selected', 'true');
+    // The pointer crossing other rows on its way to the menu leaves the highlight alone.
+    fireEvent.mouseMove(row('note.txt'));
+    flush();
+    expect(row('far.txt')).toHaveAttribute('aria-selected', 'true');
+    expect(palette()).toBeInTheDocument();
+  });
+
+  it('Shift+right-click leaves the menu to the browser', async () => {
+    await show();
+    expect(rightClick('note.txt', { shiftKey: true }).defaultPrevented).toBe(false);
+    expect(menu()).toBeNull();
+  });
+
+  it('a result in another folder only has the read actions and Show in folder', async () => {
+    await show();
+    rightClick('far.txt');
+    expect(labels()).toEqual(READ);
+  });
+
+  it('a result in the browsed folder has the write actions too', async () => {
+    await show();
+    rightClick('note.txt');
+    expect(labels()).toEqual(expect.arrayContaining([...READ, ...WRITE]));
+    expect(item('Show in folder').querySelector('small')).toHaveTextContent('Ctrl+↵');
+  });
+
+  it('a folder result has no Upload here…, having no row to upload from', async () => {
+    results = [hit(sub)];
+    await show();
+    rightClick('sub');
+    expect(labels()).toContain('Rename');
+    expect(labels()).not.toContain('Upload here…');
+  });
+
+  it('a symlink in the browsed folder is read from the listing, so it is not offered Edit', async () => {
+    results = [hit(link)];
+    await show();
+    rightClick('link.txt');
+    expect(labels()).not.toContain('Edit');
+    expect(labels()).not.toContain('Duplicate');
+    expect(labels()).toContain('Rename');
+  });
+
+  it('a result the listing does not have is not offered what needs a row', async () => {
+    results = [hit(entry(HERE, 'new.txt'))];
+    await show();
+    rightClick('new.txt');
+    for (const label of ['Edit', 'Rename', 'Move to…', 'Duplicate', 'Delete']) expect(labels()).not.toContain(label);
+    expect(labels()).toContain('Show in folder');
+  });
+
+  it('Show in folder closes the palette and goes to the result', async () => {
+    await show();
+    await pick('far.txt', 'Show in folder');
+    expect(palette()).toBeNull();
+    expect(location.pathname + location.hash).toBe('/music/#far.txt');
+  });
+
+  it.each([
+    ['Open', () => expect(location.pathname + location.search).toBe('/music/far.txt?view')],
+    ['Copy path', () => expect(copied).toEqual(['/music/far.txt'])],
+    ['Details', () => expect(screen.getByRole('dialog', { name: 'Details of far.txt' })).toBeInTheDocument()],
+  ])('%s closes the palette and acts on the result', async (label, check) => {
+    await show();
+    await pick('far.txt', label);
+    expect(palette()).toBeNull();
+    expect(menu()).toBeNull();
+    check();
+  });
+
+  it('gives focus back to what opened the palette once a dialog from the menu closes', async () => {
+    render(() => (
+      <div class="app">
+        <button data-testid="before">b</button>
+        <Browser />
+        <SearchPalette />
+      </div>
+    ));
+    await settle();
+    screen.getByTestId('before').focus();
+    await openAndSearch('x');
+    await pick('far.txt', 'Details');
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Details of far.txt' })).getByRole('button', { name: 'Close' }));
+    flush();
+    expect(document.activeElement).toBe(screen.getByTestId('before'));
+  });
+
+  it('Rename selects the row and edits it, even when the type filter hid it', async () => {
+    await show();
+    setFilter('folders');
+    flush();
+    await pick('note.txt', 'Rename');
+    expect(palette()).toBeNull();
+    expect(browserOrder().filter).toBe('all');
+    expect(cursor()).toBe(note.path);
+    const field = screen.getByRole('textbox', { name: /rename/i });
+    expect(field).toHaveValue('note.txt');
+    expect(document.activeElement).toBe(field);
+  });
+
+  it('a change picked while a file is open closes the viewer first', async () => {
+    history.replaceState(null, '', note.path + '?view');
+    syncRoute();
+    await show();
+    await pick('note.txt', 'Delete');
+    expect(mode()).toBe('browse');
+    expect(path()).toBe(HERE);
+    expect(screen.getByRole('alertdialog', { name: /note\.txt/ })).toBeInTheDocument();
+  });
+
+  it('a read action leaves the open file alone', async () => {
+    history.replaceState(null, '', note.path + '?view');
+    syncRoute();
+    await show();
+    await pick('note.txt', 'Copy path');
+    expect(mode()).toBe('view');
+    expect(copied).toEqual([note.path]);
+  });
+
+  it.each([
+    ['shift+F10', 'F10', { shiftKey: true }],
+    ['the Menu key', 'ContextMenu', {}],
+  ])('%s opens the menu of the active result, which takes the keys', async (_, key, init) => {
+    await show();
+    press('ArrowDown');
+    press(key, init);
+    expect(menu()).toHaveAttribute('aria-label', 'Actions for far.txt');
+    expect(document.activeElement).toBe(item('Open'));
+    press('ArrowDown');
+    expect(document.activeElement).toBe(item('Open in new tab'));
+    press('ArrowUp');
+    press('ArrowUp');
+    expect(document.activeElement).toBe(item('Details'));
+    expect(row('far.txt')).toHaveAttribute('aria-selected', 'true');
+
+    press('Escape');
+    expect(menu()).toBeNull();
+    expect(palette()).toBeInTheDocument();
+    expect(document.activeElement).toBe(input());
+    // The palette has its keys back.
+    press('ArrowUp');
+    expect(row('note.txt')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('closing a right-click menu returns focus to the field', async () => {
+    await show();
+    // A real press on a row takes focus off the field before the menu opens.
+    input().blur();
+    rightClick('note.txt');
+    press('Escape');
+    expect(document.activeElement).toBe(input());
+  });
+
+  it('gets focus back to the field when the menu closes without returning it', async () => {
+    await show();
+    rightClick('note.txt');
+    fireEvent.blur(window);
+    flush();
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(input());
+  });
+
+  it('a press on the scrim closes the menu only, and the next one the palette', async () => {
+    await show();
+    rightClick('note.txt');
+    const scrim = document.querySelector<HTMLElement>('.pal-wrap')!;
+    const press1 = () => {
+      fireEvent.pointerDown(scrim);
+      flush();
+      const notCancelled = fireEvent.mouseDown(scrim);
+      flush();
+      return notCancelled;
+    };
+    expect(press1()).toBe(false);
+    expect(menu()).toBeNull();
+    expect(palette()).toBeInTheDocument();
+    press1();
+    expect(palette()).toBeNull();
+  });
+
+  it('is a sheet on a phone, and its scrim closes the sheet only', async () => {
+    vi.stubGlobal('matchMedia', (q: string) => ({ matches: q === '(pointer: coarse)', addEventListener() {}, removeEventListener() {} }));
+    await show();
+    rightClick('note.txt');
+    expect(menu()).toHaveClass('sheet');
+    const scrim = document.querySelector<HTMLElement>('.sheet-scrim')!;
+    fireEvent.pointerDown(scrim);
+    fireEvent.click(scrim);
+    flush();
+    expect(menu()).toBeNull();
+    expect(palette()).toBeInTheDocument();
+  });
+
+  const down = (name: string, pointerType = 'touch') =>
+    fireEvent.pointerDown(row(name), { pointerType, pointerId: 1, clientX: 20, clientY: 20 });
+  const up = (name: string) => fireEvent.pointerUp(row(name), { pointerType: 'touch', pointerId: 1 });
+  const hold = async (ms: number) => {
+    await vi.advanceTimersByTimeAsync(ms);
+    flush();
+  };
+
+  it('a long press opens the menu of the result, and lifting the finger does not open it', async () => {
+    await show();
+    down('far.txt');
+    await hold(499);
+    expect(menu()).toBeNull();
+    await hold(1);
+    expect(menu()).toHaveAccessibleName('Actions for far.txt');
+    expect(row('far.txt')).toHaveAttribute('aria-selected', 'true');
+    up('far.txt');
+    fireEvent.click(row('far.txt'));
+    flush();
+    expect(palette()).toBeInTheDocument();
+    expect(menu()).toBeInTheDocument();
+    expect(mode()).toBe('browse');
+  });
+
+  it("takes Android's menu event for a touch as the long press, once", async () => {
+    await show();
+    down('far.txt');
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 });
+    row('far.txt').dispatchEvent(ev);
+    flush();
+    expect(ev.defaultPrevented).toBe(true);
+    const first = menu();
+    expect(first).toHaveAccessibleName('Actions for far.txt');
+    await hold(500);
+    expect(menu()).toBe(first);
+  });
+
+  it.each([
+    ['a tap', () => up('far.txt')],
+    ['a drift', () => fireEvent.pointerMove(row('far.txt'), { pointerType: 'touch', pointerId: 1, clientX: 20, clientY: 40 })],
+    ['a scroll', () => fireEvent.scroll(screen.getByRole('listbox', { name: 'Results' }))],
+    ['a cancelled touch', () => fireEvent.pointerCancel(row('far.txt'), { pointerType: 'touch', pointerId: 1 })],
+  ])('%s is not a long press', async (_, end) => {
+    await show();
+    down('far.txt');
+    await hold(200);
+    end();
+    await hold(1000);
+    expect(menu()).toBeNull();
+  });
+
+  it('holding the mouse button down on a result is not a long press', async () => {
+    await show();
+    down('far.txt', 'mouse');
+    await hold(1000);
+    expect(menu()).toBeNull();
+  });
+
+  it.each([
+    ['MacIntel', '⌘↵'],
+    ['Linux x86_64', 'Ctrl+↵'],
+  ])('spells the show in folder key the same in the footer and the menu on %s', async (platform, keys) => {
+    vi.stubGlobal('navigator', { ...navigator, platform });
+    await show();
+    expect(document.querySelector('.pal-foot .keys')).toHaveTextContent(`${keys} show in folder`);
+    rightClick('note.txt');
+    expect(item('Show in folder').querySelector('small')).toHaveTextContent(keys);
+  });
+
+  it('leaves the list as it is under an open menu while indexing, and catches up after', async () => {
+    let indexing = true;
+    const answer = respond;
+    respond = (url) =>
+      url.pathname === '/__serv/api/search' ? { results, truncated: false, indexing, filters: [] } : answer(url);
+    await show();
+    rightClick('far.txt');
+    const target = row('far.txt');
+    results = [hit(note)];
+    indexing = false;
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+    await settle();
+    expect(menu()).toHaveAccessibleName('Actions for far.txt');
+    expect(row('far.txt')).toBe(target);
+    expect(target).toHaveAttribute('aria-selected', 'true');
+    press('Escape');
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+    await settle();
+    expect(within(screen.getByRole('listbox', { name: 'Results' })).getAllByRole('option')).toHaveLength(1);
+  });
+
+  it('holds an indexing refresh while a finger is down, so the long press lasts', async () => {
+    const answer = respond;
+    respond = (url) =>
+      url.pathname === '/__serv/api/search' ? { results, truncated: false, indexing: true, filters: [] } : answer(url);
+    await show();
+    const target = row('far.txt');
+    // The retry falls due in the middle of the press.
+    await hold(RETRY_MS - 100);
+    down('far.txt');
+    results = [hit(note)];
+    await hold(100);
+    await settle();
+    expect(row('far.txt')).toBe(target);
+    await hold(400);
+    expect(menu()).toHaveAccessibleName('Actions for far.txt');
+  });
+
+  it.each(['pointerUp', 'pointerCancel'] as const)('refreshes again after a %s', async (end) => {
+    const answer = respond;
+    respond = (url) =>
+      url.pathname === '/__serv/api/search' ? { results, truncated: false, indexing: true, filters: [] } : answer(url);
+    await show();
+    down('far.txt');
+    results = [hit(note)];
+    await hold(100);
+    fireEvent[end](row('far.txt'), { pointerType: 'touch', pointerId: 1 });
+    await hold(RETRY_MS);
+    await settle();
+    expect(within(screen.getByRole('listbox', { name: 'Results' })).getAllByRole('option')).toHaveLength(1);
   });
 });

@@ -298,7 +298,7 @@ impl Ctx {
     }
 
     /// Resolves an existing folder that a new entry goes into.
-    fn folder(&self, path: &str, op: Op, asked: &Path) -> WriteResult<Resolved> {
+    pub(crate) fn folder(&self, path: &str, op: Op, asked: &Path) -> WriteResult<Resolved> {
         let dir = self.resolve(path, op, asked)?;
         if !dir.is_dir() {
             return Err(WriteError::BadRequest("path must be a folder"));
@@ -386,6 +386,9 @@ impl Ctx {
         ))
     }
 }
+
+/// A `mkdir` whose name is taken.
+pub(crate) const NAME_EXISTS: &str = "the name already exists";
 
 /// Why a folder with its own access rule, or one holding such a folder, is kept.
 const PINNED: &str =
@@ -482,7 +485,7 @@ pub fn mkdir(ctx: &Ctx, path: &str, name: &str) -> WriteResult<Entry> {
     }
     safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
     holder.mkdir(name_os).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => WriteError::Conflict("the name already exists"),
+        io::ErrorKind::AlreadyExists => WriteError::Conflict(NAME_EXISTS),
         _ => e.into(),
     })?;
     ctx.entry(&dir.rel, name, &target)
@@ -749,8 +752,11 @@ pub enum OnConflict {
     Rename,
 }
 
-/// The most numbered copies of one name an upload will look through.
-const MAX_COPIES: u32 = 9999;
+/// The most numbered copies of one name an upload or a copy will look through.
+pub(crate) const MAX_COPIES: u32 = 9999;
+
+/// Every numbered name up to [`MAX_COPIES`] is taken.
+pub(crate) const TOO_MANY_COPIES: &str = "too many copies of that name";
 
 /// The largest text file `edit` writes or replaces: the size of the code viewer's highlighting
 /// limit, so "small enough to highlight" and "small enough to edit" are one rule.
@@ -871,7 +877,22 @@ pub fn prepare_upload(
         rel_name,
         on_conflict,
         preconditions,
-        false,
+        Allow::Nothing,
+    )
+}
+
+/// [`prepare_upload`] for a file that takes the place of a folder a `COPY` is about to remove,
+/// so that it can be written in full first. The folder holding the name is no conflict; the file
+/// is only placed on a free name ([`OnConflict::Fail`]), so the folder has to be gone by then.
+pub(crate) fn prepare_over_folder(ctx: &Ctx, path: &str, name: &str) -> WriteResult<UploadTarget> {
+    prepare(
+        ctx,
+        Op::Upload,
+        path,
+        name,
+        OnConflict::Fail,
+        Preconditions::default(),
+        Allow::Folder,
     )
 }
 
@@ -903,7 +924,11 @@ pub fn prepare_dav_put(
         name,
         on_conflict,
         preconditions.clone(),
-        own_lock,
+        if own_lock {
+            Allow::Empty
+        } else {
+            Allow::Nothing
+        },
     );
     let first = match upload {
         Ok(up) => return Ok((Op::Upload, up)),
@@ -943,18 +968,39 @@ pub fn prepare_edit(
     if on_conflict == OnConflict::Rename {
         return Err(WriteError::BadRequest("an edit can't be renamed"));
     }
-    prepare(ctx, Op::Edit, path, name, on_conflict, preconditions, false)
+    prepare(
+        ctx,
+        Op::Edit,
+        path,
+        name,
+        on_conflict,
+        preconditions,
+        Allow::Nothing,
+    )
 }
 
 /// The error for an upload onto a name that is taken and may not be replaced.
-const FILE_EXISTS: &str = "the file already exists";
+pub(crate) const FILE_EXISTS: &str = "the file already exists";
+
+/// An upload whose name is a folder's.
+pub(crate) const FOLDER_HAS_NAME: &str = "a folder has that name";
 
 /// The upload or edit refusal when the caller can't read the destination folder.
 const TARGET_CONFLICT: &str = "the target can't be written";
 
-/// The one body of [`prepare_upload`], [`prepare_edit`] and [`prepare_dav_put`]. `op` is `Upload`
-/// or `Edit`. With `over_empty`, an upload's `Overwrite` stands without `delete` when the target
-/// is a zero-byte regular file (nothing is lost by replacing it).
+/// What may hold the name beyond what `on_conflict` and the caller's permissions allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Allow {
+    Nothing,
+    /// An upload's `Overwrite` stands without `delete` when the target is a zero-byte regular
+    /// file (nothing is lost by replacing it).
+    Empty,
+    /// A folder that is removed before the file is placed (see [`prepare_over_folder`]).
+    Folder,
+}
+
+/// The one body of [`prepare_upload`], [`prepare_over_folder`], [`prepare_edit`] and
+/// [`prepare_dav_put`]. `op` is `Upload` or `Edit`.
 fn prepare(
     ctx: &Ctx,
     op: Op,
@@ -962,7 +1008,7 @@ fn prepare(
     rel_name: &str,
     on_conflict: OnConflict,
     preconditions: Preconditions,
-    over_empty: bool,
+    allow: Allow,
 ) -> WriteResult<UploadTarget> {
     let editing = op == Op::Edit;
     // The names are checked first, so a `..` never reaches the rule lookup.
@@ -1026,9 +1072,9 @@ fn prepare(
     };
 
     // An edit replaces with `edit` alone; an upload needs `delete` to replace, bar the empty file
-    // the caller's own lock covers (`over_empty`). That file is remembered, so the move can check
-    // it is still the same empty file.
-    let empty_file = if over_empty {
+    // the caller's own lock covers (`Allow::Empty`). That file is remembered, so the move can
+    // check it is still the same empty file.
+    let empty_file = if allow == Allow::Empty {
         found
             .as_ref()
             .ok()
@@ -1063,7 +1109,9 @@ fn prepare(
             check_numbered_name(&file_name, 1)?;
         }
         Ok((_, stat)) if stat.is_dir() => {
-            return Err(public_error(WriteError::Conflict("a folder has that name")));
+            if allow != Allow::Folder {
+                return Err(public_error(WriteError::Conflict(FOLDER_HAS_NAME)));
+            }
         }
         Ok(_) if on_conflict != OnConflict::Overwrite => {
             return Err(public_error(WriteError::Conflict(FILE_EXISTS)));
@@ -1243,6 +1291,14 @@ fn check_numbered_name(name: &str, n: u32) -> WriteResult<String> {
     Ok(numbered)
 }
 
+/// A folder's numbered name: ` (n)` at the end, as a folder has no extension.
+pub(crate) fn numbered_folder_name(name: &str, n: u32) -> WriteResult<String> {
+    let numbered = format!("{name} ({n})");
+    safe_path::validate_name(&numbered)
+        .map_err(|_| WriteError::BadRequest("the numbered name is too long"))?;
+    Ok(numbered)
+}
+
 /// Places the file `part` as `name` in `dir`, or as the first free `name (n)` up to `max`.
 /// Returns the name that was used. `TargetLocks` and `reserved` are keyed by path, so they
 /// get the folder's canonical path joined with the name.
@@ -1271,7 +1327,7 @@ fn place_numbered(
             return Ok(candidate);
         }
     }
-    Err(WriteError::Conflict("too many copies of that name"))
+    Err(WriteError::Conflict(TOO_MANY_COPIES))
 }
 
 /// What [`finish_upload`] placed.
@@ -1377,7 +1433,7 @@ fn place_upload(ctx: &Ctx, up: &UploadTarget) -> WriteResult<Placed> {
                 // The folder check already looked at the target, so this is the same stat.
                 match dir.lstat(file_name) {
                     Ok(m) if m.is_dir() => {
-                        return Err(WriteError::Conflict("a folder has that name"));
+                        return Err(WriteError::Conflict(FOLDER_HAS_NAME));
                     }
                     // Without `delete`, only the empty file that was seen may go: the `fs/*`
                     // and raw `PUT`/`PATCH` calls ignore DAV locks and may have filled it.
