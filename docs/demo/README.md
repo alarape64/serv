@@ -20,7 +20,7 @@ npx hyperframes preview              # optional: scrub and edit in the browser
 
 ## Encoding
 
-Every clip made with `docs/demo/encode.sh` (the hero and the edit clip) is encoded the same way. The phone and resume clips still use ffmpeg, as described below, and were not re-encoded.
+Every clip made with `docs/demo/encode.sh` (the hero, the edit clip and the resume clip) is encoded the same way. The phone clip still uses ffmpeg, as described below.
 
 ```sh
 docs/demo/encode.sh PROJECT OUT.webp [QUALITY KMIN KMAX]   # defaults: 88 4 7
@@ -61,9 +61,9 @@ docs/demo/stills/render.sh           # every framed still -> docs/images/<name>.
 ```
 
 - `launch-kit.sh` builds the folder behind the browser and viewer stills: a README, photos (one with EXIF data), videos with a subtitle file, music, sales data, source files, fonts and a PDF report. Its text files are committed in `launch-kit/`, and it needs a built serv and playwright-cli to print the PDF. Rerunning it gives the same folder, apart from the PDF's timestamps.
-- The browser, menu and viewer shots are `browser-list-dark`, `browser-grid-dark`, `context-menu` (in `docs/file-browser.md`) and `viewer-*`. `ONLY=kit` takes all of them. They have no composition: the script writes each capture straight to `docs/images/`, as JPEG for the three photographic ones. The two browser shots run serv with `--write`, so the header shows New folder, New file, New paste and Upload. At 1280 wide that header takes two rows.
-- **Fonts.** The UI's font stack ends in `system-ui`, which headless Chromium may take from a monospace fontconfig default. The list, menu and viewer shots set `FONTCONFIG_FILE=fonts-sans.conf` to get a sans (Adwaita Sans), as a desktop browser shows it. The grid and the clips keep the browser's default.
-- `capture-stills.sh` takes each shot with playwright-cli. `write-upload` uses `playwright-light.json` (1440x810 at 2x, light theme) and throttles uploads to 64 KB/s, so the queue shows real progress. `search` uses the same light theme at 1280x600, on a copy of the fixture with set file dates. `ONLY=search` takes one shot.
+- The browser, menu and viewer shots are `browser-list-dark`, `browser-grid-dark`, `context-menu` and `selection-bar` (both in `docs/file-browser.md`) and `viewer-*`. `ONLY=kit` takes all of them. They have no composition: the script writes each capture straight to `docs/images/`, as JPEG for the four photographic ones. The browser, menu and selection bar shots run serv with `--write`, so the header shows New folder, New file, New paste and Upload. At 1280 wide that header takes two rows.
+- **Fonts.** The UI's font stack ends in `system-ui`, which headless Chromium may take from a monospace fontconfig default. The list, menu, selection bar and viewer shots set `FONTCONFIG_FILE=fonts-sans.conf` to get a sans (Adwaita Sans), as a desktop browser shows it. The grid and the clips keep the browser's default.
+- `capture-stills.sh` takes each shot with playwright-cli. `write-upload` uses `playwright-light.json` (1440x810 at 2x, light theme) and throttles uploads to 64 KB/s, so the queue shows real progress. `search` uses the same light theme at 1280x600, on a copy of the fixture with set file dates. `ONLY=search` takes one shot. To take several at once, give each run its own `S=name`, the playwright-cli session name.
 - `terminal` is the startup banner. `capture-stills.sh` runs serv in its own namespaces (it needs unshare, bwrap and the `veth` kernel module), so the output is real but shows no path or address of your machine. `render.sh` runs `fill-terminal.py`, which copies the captured text into the composition. The banner shows serv's version, so retake it after a release: `ONLY=terminal docs/demo/capture-stills.sh && docs/demo/stills/render.sh terminal`.
 - `stills/compositions/<name>.html` is one held frame (`data-no-timeline`) at the image's final size, with the capture placed 1:1. `render.sh` renders it as a one-frame PNG sequence, so the capture is never resampled.
 - **House look:** the demo's ground (`#0a0d14` with brand purple rising from the top left and a faint blue from the bottom right), 128 px of padding at 2x, and the capture in a card with 28 px corners, a soft drop shadow and a 2 px hairline. No window chrome, except the plain title bar on `terminal`, which matches the clips. Use it for every new still except the browser, menu and viewer ones, which stay raw, and don't mix framed and raw shots in one README section.
@@ -87,19 +87,16 @@ ffmpeg -i renders/phone.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
 
 ## Resumable upload clip
 
-`docs/images/resume.webp` (the README's "Resumable uploads") is made the same way from `resume/`.
+`docs/images/resume.webp` (the README's "Resumable uploads") is made from `resume/`. `docs/images/resume.png` is its still fallback.
 
 ```sh
 docs/demo/resume/capture.sh          # one real upload with a dropped connection -> resume/assets/capture/
-cd docs/demo/resume
-npx hyperframes render --quality delivery -o renders/resume.mp4
-ffmpeg -i renders/resume.mp4 -vf "fps=24,scale=1280:-1:flags=lanczos" \
-  -c:v libwebp_anim -lossless 0 -q:v 100 -compression_level 6 -loop 0 ../../images/resume.webp
+docs/demo/resume/encode.sh           # -> docs/images/resume.webp and resume.png, checked for ghosting
 ```
 
-- `capture.sh` serves a temp copy of `Documents/` with `--write`, clicks Upload and throttles the upload to 420 KB/s. Once serv holds about 45% of the file, it kills serv (the open request fails and the row shows **Resuming…**) and takes the page offline. Then it restarts serv on the same port and goes back online. The frames become `upload.mp4` (real time), `open.png` is the opening state, and `cues.json` records when each event happened and the `Upload-Offset` of every request.
+- `capture.sh` serves a temp copy of `Documents/` with `--write`, clicks Upload and throttles the upload to 420 KB/s. Once serv holds about 45% of the file, it kills serv (the open request fails and the row shows **Resuming…**) and takes the page offline. It uses `SIGKILL`, because serv lets open requests finish on `SIGTERM`. Then it restarts serv on the same port and goes back online. The frames become `upload.mp4` (real time), `open.png` is the opening state, and `cues.json` records when each event happened and the `Upload-Offset` of every request.
 - `compositions/upload.html` cuts the recording into five pieces, speeds the upload up 1.6x and shortens the offline wait. The cue times in its comments come from `cues.json`, so a new capture needs them checked.
-- Encode at `-q:v 100`. At 80 to 95 the WebP encoder treats near-black pixels as unchanged, and the queue panel leaves faint blocks on the background after the camera pulls back.
+- `encode.sh` uses the shared encoder (see [Encoding](#encoding)) at quality 92 with a keyframe every 4-7 frames, and writes about 1.6 MB. Quality 84 with 5-8 fails the check on the hold after the loop blend.
 
 ## Edit clip
 
