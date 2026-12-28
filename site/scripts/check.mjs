@@ -1,7 +1,9 @@
 // Validates a built site and prints one line per problem. Each rule is one function.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import siteManifest from '../docs-manifest.mjs';
 import { SITE_PATH, SITE_URL, jsStrings, readSite, safeDecode } from './build.mjs';
+import { manifestProblems } from './docs-pages.mjs';
 
 const CLIPS = ['media/demo.webp', 'media/edit.webp', 'media/resume.webp', 'media/phone.webp'];
 const LOADING_RELS = new Set([
@@ -39,6 +41,8 @@ const FILE_ATTRS = new Set([
 ]);
 const SITE_IMAGES = new Set(['og:image', 'twitter:image']);
 const NETWORK_APIS = ['fetch(', 'XMLHttpRequest', 'sendBeacon', 'WebSocket', 'EventSource'];
+// GitHub Pages' error page: not listed anywhere, so it needs no metadata of its own.
+const NOT_FOUND = '404.html';
 
 const quote = (value) => JSON.stringify(value);
 const where = (ref) => (ref.attr === 'css' ? 'CSS url()' : `<${ref.tag.name} ${ref.attr}>`);
@@ -48,6 +52,36 @@ const isHref = (ref) => ref.attr === 'href' || ref.attr === 'xlink:href';
 const rels = (tag) => (tag.attrs.get('rel') ?? '').toLowerCase().split(/\s+/);
 const htmlPages = ({ sources }) => sources.filter((source) => /\.html?$/i.test(source.path));
 const opening = (page, name) => page.tags.filter((tag) => !tag.closing && tag.name === name);
+const listedPages = (site) => htmlPages(site).filter((page) => page.path !== NOT_FOUND);
+const pageUrl = (file) => SITE_URL + file.replace(/(?<=^|\/)index\.html$/, '');
+const isLink = (ref) => isHref(ref) && (ref.tag.name === 'a' || ref.tag.name === 'area');
+// A link that spells out this site's address, as a URL to resolve from the site's root, or null.
+const ownAddress = (ref) =>
+  isLink(ref) && ref.url.startsWith(SITE_URL) ? ref.url.slice(SITE_URL.length) : null;
+
+/** The non-empty `content` of every `<meta {attribute}="{key}">`. */
+const metaValues = (page, attribute, key) =>
+  opening(page, 'meta')
+    .filter((tag) => tag.attrs.get(attribute)?.toLowerCase() === key)
+    .map((tag) => tag.attrs.get('content')?.trim())
+    .filter(Boolean);
+
+const idsOf = (page) =>
+  new Set(
+    page.tags
+      .filter((tag) => !tag.closing && tag.attrs.has('id'))
+      .map((tag) => tag.attrs.get('id')),
+  );
+
+/** The page's own <title>. An <svg> can hold one too, which is not the page's. */
+function pageTitle(page) {
+  let svgDepth = 0;
+  for (const tag of page.tags) {
+    if (tag.name === 'svg') svgDepth += tag.closing ? -1 : 1;
+    else if (tag.name === 'title' && !tag.closing && svgDepth === 0) return tag.text.trim();
+  }
+  return '';
+}
 
 /** Whether the browser fetches this URL without the visitor asking. */
 function loads(ref) {
@@ -73,43 +107,42 @@ function resolveFile(files, from, url) {
   return files.has(index) ? index : null;
 }
 
-// Rule 1: index.html has its document basics.
+// Rule 1: there is an index.html, and every page has its document basics. 404.html needs no
+// description.
 function documentBasics(site) {
-  const page = htmlPages(site).find((source) => source.path === 'index.html');
-  if (!page) return ['index.html: missing'];
-  const meta = (name) =>
-    opening(page, 'meta').some(
-      (tag) => tag.attrs.get('name')?.toLowerCase() === name && tag.attrs.get('content')?.trim(),
-    );
-  let svgDepth = 0;
-  let title = false;
-  for (const tag of page.tags) {
-    if (tag.name === 'svg') svgDepth += tag.closing ? -1 : 1;
-    // An <svg> can hold its own <title>, which is not the page's.
-    else if (tag.name === 'title' && svgDepth === 0 && tag.text.trim()) title = true;
+  const pages = htmlPages(site);
+  const problems = pages.some((page) => page.path === 'index.html') ? [] : ['index.html: missing'];
+  for (const page of pages) {
+    const report = (problem) => problems.push(`${page.path}: ${problem}`);
+    const headings = opening(page, 'h1').length;
+    if (!opening(page, 'html').some((tag) => tag.attrs.get('lang')?.trim())) {
+      report('<html> has no lang');
+    }
+    if (!pageTitle(page)) report('no <title>');
+    if (page.path !== NOT_FOUND && metaValues(page, 'name', 'description').length === 0) {
+      report('no meta description');
+    }
+    if (metaValues(page, 'name', 'viewport').length === 0) report('no meta viewport');
+    if (headings !== 1) report(`expected exactly one <h1>, found ${headings}`);
   }
-  const headings = opening(page, 'h1').length;
-
-  const problems = [];
-  if (!opening(page, 'html').some((tag) => tag.attrs.get('lang')?.trim())) {
-    problems.push('<html> has no lang');
-  }
-  if (!title) problems.push('no <title>');
-  if (!meta('description')) problems.push('no meta description');
-  if (!meta('viewport')) problems.push('no meta viewport');
-  if (headings !== 1) problems.push(`expected exactly one <h1>, found ${headings}`);
-  return problems.map((problem) => `index.html: ${problem}`);
+  return problems;
 }
 
-// Rule 2: local references in HTML and CSS resolve. 404.html is rule 11's.
+// Rule 2: local references in HTML and CSS resolve, and so do links to this site's address.
+// 404.html's local references are rule 11's.
 function localReferences({ files, sources }) {
   const problems = [];
   for (const source of sources) {
-    if (source.path === '404.html' || !/\.(html?|css)$/i.test(source.path)) continue;
+    if (!/\.(html?|css)$/i.test(source.path)) continue;
     for (const ref of source.refs) {
-      // Root-relative URLs are rule 3's.
-      if (!FILE_ATTRS.has(ref.attr) || !isLocalFile(ref) || ref.url.startsWith('/')) continue;
-      if (!resolveFile(files, source.path, ref.url)) {
+      const own = ownAddress(ref);
+      if (own === null) {
+        // Root-relative URLs are rule 3's.
+        if (source.path === NOT_FOUND || ref.url.startsWith('/')) continue;
+        if (!FILE_ATTRS.has(ref.attr) || !isLocalFile(ref)) continue;
+      }
+      const [from, url] = own === null ? [source.path, ref.url] : ['index.html', own];
+      if (!resolveFile(files, from, url)) {
         problems.push(`${source.path}: ${where(ref)} ${quote(ref.url)} does not resolve to a file`);
       }
     }
@@ -175,7 +208,7 @@ function absoluteUrls({ files, sources }) {
           const file = safeDecode(url.slice(SITE_URL.length).split(/[?#]/)[0]);
           if (!files.has(file)) report(`${name} ${quote(url)} has no file in the build`);
         }
-      } else if (isHref(ref) && (tag.name === 'a' || tag.name === 'area')) {
+      } else if (isLink(ref)) {
         if (hasScheme(url) && !/^https:/i.test(url)) {
           report(`<${tag.name} href> ${quote(url)} must be https:`);
         }
@@ -224,7 +257,7 @@ function anchors(site) {
   return problems;
 }
 
-// Rule 8: links into the repository on GitHub point at something that exists.
+// Rule 8: links into the repository on GitHub, to view or edit, point at something that exists.
 async function repositoryLinks({ sources, repoRoot }) {
   const problems = [];
   for (const source of sources) {
@@ -232,7 +265,8 @@ async function repositoryLinks({ sources, repoRoot }) {
       if (!isHref(ref)) continue;
       const link = URL.parse(ref.url);
       if (link?.hostname !== 'github.com') continue;
-      const match = /^\/codemonkey800\/serv\/(?:blob|tree)\/main(?:\/(.*))?$/.exec(link.pathname);
+      const inRepo = /^\/codemonkey800\/serv\/(?:blob|tree|edit)\/main(?:\/(.*))?$/;
+      const match = inRepo.exec(link.pathname);
       if (!match) continue;
       const target = path.join(repoRoot, safeDecode(match[1] ?? ''));
       const inside = !path.relative(repoRoot, target).startsWith('..');
@@ -323,6 +357,110 @@ function notFoundPage({ files, sources }) {
   return problems;
 }
 
+// Rule 12: a #fragment in a link to a page names an id on that page. A bare #fragment is
+// rule 7's, and a link to a page that doesn't exist is rule 2's.
+function pageAnchors(site) {
+  const pages = new Map(htmlPages(site).map((page) => [page.path, page]));
+  const problems = [];
+  for (const page of pages.values()) {
+    for (const ref of page.refs) {
+      const hash = ref.url.indexOf('#') + 1;
+      const own = ownAddress(ref);
+      if (!isLink(ref) || hash === 0 || hash === ref.url.length) continue;
+      if (own === null && !isLocalFile(ref)) continue;
+      let from = page.path;
+      let url = ref.url;
+      if (own !== null) {
+        from = 'index.html';
+        url = own;
+      } else if (from === NOT_FOUND && url.startsWith(SITE_PATH)) {
+        // 404.html's local URLs start with /serv/ (rule 11), and no other page's start with /.
+        from = 'index.html';
+        url = url.slice(SITE_PATH.length);
+      } else if (url.startsWith('/')) continue;
+      const target = pages.get(resolveFile(site.files, from, url));
+      if (target && !idsOf(target).has(safeDecode(ref.url.slice(hash)))) {
+        problems.push(
+          `${page.path}: <a href> ${quote(ref.url)} has no matching id in ${target.path}`,
+        );
+      }
+    }
+  }
+  return problems;
+}
+
+// Rule 13: every page but 404.html has a canonical link and og:url that are its own address,
+// og:title, og:description, and a title and description no other page has. An address outside
+// the site is rule 5's.
+function pageMetadata(site) {
+  const problems = [];
+  const titles = new Map();
+  const descriptions = new Map();
+  for (const page of listedPages(site)) {
+    const report = (problem) => problems.push(`${page.path}: ${problem}`);
+    const url = pageUrl(page.path);
+    const canonical = opening(page, 'link')
+      .filter((tag) => rels(tag).includes('canonical'))
+      .map((tag) => tag.attrs.get('href') ?? '');
+    for (const [name, values] of [
+      ['canonical link', canonical],
+      ['og:url', metaValues(page, 'property', 'og:url')],
+    ]) {
+      if (values.length === 0) report(`no ${name}`);
+      for (const value of values) {
+        if (value !== url && value.startsWith(SITE_URL)) {
+          report(`${name} ${quote(value)} must be ${quote(url)}`);
+        }
+      }
+    }
+    for (const name of ['og:title', 'og:description']) {
+      if (metaValues(page, 'property', name).length === 0) report(`no ${name}`);
+    }
+    for (const [name, value, seen] of [
+      ['<title>', pageTitle(page), titles],
+      ['meta description', metaValues(page, 'name', 'description')[0], descriptions],
+    ]) {
+      if (!value) continue; // Rule 1's.
+      if (seen.has(value)) report(`same ${name} as ${seen.get(value)}`);
+      else seen.set(value, page.path);
+    }
+  }
+  return problems;
+}
+
+// Rule 14: sitemap.xml lists the address of every page but 404.html, once, and nothing else.
+// A build with pages under docs/ must have one.
+async function sitemap(site) {
+  const pages = listedPages(site);
+  if (!site.files.has('sitemap.xml')) {
+    return pages.some((page) => page.path.startsWith('docs/')) ? ['sitemap.xml: missing'] : [];
+  }
+  const xml = await fs.readFile(path.join(site.distDir, 'sitemap.xml'), 'utf8');
+  const locations = xml.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<loc>\s*([^<]*?)\s*<\/loc>/g);
+  const expected = new Set(pages.map((page) => pageUrl(page.path)));
+  const listed = new Set();
+  const problems = [];
+  const report = (url, problem) => problems.push(`sitemap.xml: ${quote(url)} ${problem}`);
+  for (const [, url] of locations) {
+    if (listed.has(url)) report(url, 'is listed twice');
+    else if (!expected.has(url)) report(url, 'is not the address of a page');
+    listed.add(url);
+  }
+  for (const url of expected) if (!listed.has(url)) report(url, 'is missing');
+  return problems;
+}
+
+// Rule 15: every docs/*.md in the repository is a guide in the manifest or left out of it, never
+// both, every file the manifest names exists, and every guide has its page.
+async function guidesManifest({ files, repoRoot, manifest }) {
+  const problems = await manifestProblems({ docsDir: path.join(repoRoot, 'docs'), manifest });
+  for (const { file } of manifest.groups.flatMap((group) => group.guides)) {
+    const page = `docs/${file.replace(/\.md$/, '')}/index.html`;
+    if (!files.has(page)) problems.push(`docs/${file}: the build has no ${page}`);
+  }
+  return problems;
+}
+
 const RULES = [
   documentBasics,
   localReferences,
@@ -335,14 +473,18 @@ const RULES = [
   copyCommands,
   eagerClips,
   notFoundPage,
+  pageAnchors,
+  pageMetadata,
+  sitemap,
+  guidesManifest,
 ];
 
-export async function check({ distDir, repoRoot }) {
+export async function check({ distDir, repoRoot, manifest = siteManifest }) {
   const { files, sources } = await readSite(distDir).catch((error) => {
     if (error.code !== 'ENOENT') throw error;
     return { files: [], sources: [] };
   });
-  const site = { files: new Set(files), sources, repoRoot };
+  const site = { files: new Set(files), sources, distDir, repoRoot, manifest };
   const problems = [];
   for (const rule of RULES) problems.push(...(await rule(site)));
   return [...new Set(problems)];
