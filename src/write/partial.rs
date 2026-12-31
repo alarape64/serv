@@ -32,13 +32,14 @@ use super::{
 };
 use crate::access::{Caller, Op};
 use crate::names::{is_trash, is_upload_temp};
+use crate::roots::Roots;
 use crate::safe_path::{self, PathError};
 
 /// How long a finished upload with a token is remembered.
 pub const DONE_TTL: Duration = Duration::from_secs(600);
 /// The most finished uploads remembered at once.
 pub const DONE_CAP: usize = 1024;
-/// The most entries the startup scan looks at.
+/// The most entries the startup scan looks at in each root.
 pub const SCAN_CAP: usize = 1_000_000;
 /// The slot limit shared by partial uploads and displaced folders on Unix,
 /// and applied to each separately where folder cleanup is unavailable.
@@ -142,6 +143,8 @@ pub fn locate(
     }
     safe_path::validate_rel_name(rel_name)?;
     ctx.check_new_name(rel_name)?;
+    let (path, rel_name) = ctx.rebase(path, rel_name)?;
+    let path = path.as_ref();
     let (subdirs, file_name) = rel_name.rsplit_once('/').unwrap_or(("", rel_name));
     let subdirs: Vec<&str> = subdirs.split('/').filter(|n| !n.is_empty()).collect();
 
@@ -156,12 +159,12 @@ pub fn locate(
         Err(WriteError::Path(PathError::NotFound)) => return Ok(None),
         Err(e) => return Err(e),
     }
-    let target = safe_path::resolve_new(&ctx.root, path, rel_name)?;
-    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
+    let target = ctx.roots.resolve_new(path, rel_name)?;
+    ctx.roots.check_cache_target(&ctx.names, &target)?;
     let Some(target_dir) = target.parent() else {
         return Err(WriteError::BadRequest("invalid name"));
     };
-    let real_dir = safe_path::real_of_new(&ctx.root, target_dir)?;
+    let real_dir = ctx.real_of_new(&asked_dir, target_dir)?;
     ctx.check_real(Op::Upload, &asked_dir, &real_dir)?;
 
     // No folder is created here: a folder that isn't there has no partial.
@@ -170,7 +173,7 @@ pub fn locate(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    if ctx.root.rel_of(&canon) != Some(real_dir.as_path()) {
+    if ctx.roots.rel_of(&canon).as_deref() != Some(real_dir.as_path()) {
         return Err(WriteError::Path(PathError::Forbidden));
     }
     Ok(Some(canon.join(part_name(&ctx.caller, file_name, token))))
@@ -233,15 +236,20 @@ pub fn sweep_interval(expiry: Duration) -> Duration {
     (expiry / 4).clamp(Duration::from_millis(250), Duration::from_secs(60))
 }
 
-/// The background task that deletes abandoned partials: one capped scan of `root` (blocking, on
-/// the blocking pool), one sweep of what it found, and, with `periodic`, a cheap tick every
+/// The background task that deletes abandoned partials: one scan of every root, each capped
+/// (blocking, on the blocking pool), one sweep of what it found, and, with `periodic`, a cheap tick every
 /// [`sweep_interval`] over the registered paths after that. With no writes allowed, it returns
 /// after the first sweep. Errors, including read-only mounts, are ignored. With `periodic` it
 /// runs until the runtime drops it.
-pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duration, periodic: bool) {
+pub async fn run_sweeper(
+    partials: Arc<Partials>,
+    roots: Arc<Roots>,
+    expiry: Duration,
+    periodic: bool,
+) {
     let scanner = partials.clone();
-    let scan_root = root.clone();
-    let scan = tokio::task::spawn_blocking(move || scanner.scan(&scan_root, SCAN_CAP)).await;
+    let scanned = roots.clone();
+    let scan = tokio::task::spawn_blocking(move || scanner.scan_roots(&scanned, SCAN_CAP)).await;
     match scan {
         Ok(scan) => {
             if scan.capped {
@@ -254,8 +262,8 @@ pub async fn run_sweeper(partials: Arc<Partials>, root: PathBuf, expiry: Duratio
         Err(e) => debug!("upload scan failed: {e}"),
     }
     let sweep = |partials: Arc<Partials>| {
-        let root = root.clone();
-        tokio::task::spawn_blocking(move || partials.sweep(&root, SystemTime::now(), expiry))
+        let roots = roots.clone();
+        tokio::task::spawn_blocking(move || partials.sweep_roots(&roots, SystemTime::now(), expiry))
     };
     if !periodic {
         let _ = sweep(partials).await;
@@ -460,46 +468,63 @@ impl Partials {
     /// Registers every leftover partial under `root`, found with one walk that follows no link
     /// and looks at no more than `max_entries` entries.
     pub fn scan(&self, root: &Path, max_entries: usize) -> Scan {
+        self.scan_folders([root], max_entries)
+    }
+
+    /// [`Partials::scan`] of every root. Each has its own cap, so a large one can't keep the
+    /// ones after it from being scanned.
+    pub fn scan_roots(&self, roots: &Roots, max_entries: usize) -> Scan {
+        let folders = roots.mounts().iter().map(|m| m.root.canon.as_path());
+        self.scan_folders(folders, max_entries)
+    }
+
+    fn scan_folders<'a>(
+        &self,
+        folders: impl IntoIterator<Item = &'a Path>,
+        max_entries: usize,
+    ) -> Scan {
         let mut scan = Scan {
             registered: 0,
             capped: false,
         };
-        let mut seen = 0usize;
         let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
-        let mut entries = WalkDir::new(root)
-            .follow_links(false)
-            .follow_root_links(false)
-            .max_open(crate::WALK_MAX_OPEN)
-            .into_iter();
-        while let Some(entry) = entries.next() {
-            let Ok(entry) = entry else { continue };
-            seen += 1;
-            if seen > max_entries {
-                scan.capped = true;
-                break;
-            }
-            if entry.depth() == 0 {
-                continue;
-            }
-            let kind = entry.file_type();
-            // What is in the trash is not an upload in progress, and doesn't count.
-            if kind.is_dir() && entry.file_name().to_str().is_some_and(is_trash) {
-                entries.skip_current_dir();
-                continue;
-            }
-            if (kind.is_file() || kind.is_dir())
-                && entry.file_name().to_str().is_some_and(is_upload_temp)
-            {
-                if self.slot(entry.path(), kind.is_dir()).is_err() {
+        'folders: for folder in folders {
+            let mut seen = 0usize;
+            let mut entries = WalkDir::new(folder)
+                .follow_links(false)
+                .follow_root_links(false)
+                .max_open(crate::WALK_MAX_OPEN)
+                .into_iter();
+            while let Some(entry) = entries.next() {
+                let Ok(entry) = entry else { continue };
+                seen += 1;
+                if seen > max_entries {
                     scan.capped = true;
-                    if self.folder_cleanup || !kind.is_dir() {
-                        break;
-                    }
-                } else {
-                    scan.registered += 1;
+                    break;
                 }
-                if kind.is_dir() {
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let kind = entry.file_type();
+                // What is in the trash is not an upload in progress, and doesn't count.
+                if kind.is_dir() && entry.file_name().to_str().is_some_and(is_trash) {
                     entries.skip_current_dir();
+                    continue;
+                }
+                if (kind.is_file() || kind.is_dir())
+                    && entry.file_name().to_str().is_some_and(is_upload_temp)
+                {
+                    if self.slot(entry.path(), kind.is_dir()).is_err() {
+                        scan.capped = true;
+                        if self.folder_cleanup || !kind.is_dir() {
+                            break 'folders;
+                        }
+                    } else {
+                        scan.registered += 1;
+                    }
+                    if kind.is_dir() {
+                        entries.skip_current_dir();
+                    }
                 }
             }
         }
@@ -510,6 +535,20 @@ impl Partials {
     /// how many it removed. A partial that is being written (its lock is taken) is skipped. A
     /// registered path that is gone or changed kind is forgotten. Symlinks are left alone.
     pub fn sweep(&self, root: &Path, now: SystemTime, expiry: Duration) -> usize {
+        self.sweep_in(|_| Some(root), now, expiry)
+    }
+
+    /// [`Partials::sweep`] over several roots: each partial is removed from the root holding it.
+    pub fn sweep_roots(&self, roots: &Roots, now: SystemTime, expiry: Duration) -> usize {
+        self.sweep_in(|path| roots.base_of(path), now, expiry)
+    }
+
+    fn sweep_in<'a>(
+        &self,
+        root_of: impl Fn(&Path) -> Option<&'a Path>,
+        now: SystemTime,
+        expiry: Duration,
+    ) -> usize {
         let slots: Vec<(PathBuf, Arc<Slot>)> = lock(&self.slots)
             .entries
             .iter()
@@ -517,6 +556,8 @@ impl Partials {
             .collect();
         let mut removed = 0;
         for (path, slot) in slots {
+            // Every partial was found or made inside a root.
+            let Some(root) = root_of(&path) else { continue };
             let _mutation = MOVE_GATE.read().unwrap_or_else(PoisonError::into_inner);
             if !self.is_registered(&path, &slot) {
                 continue;
@@ -902,12 +943,13 @@ mod tests {
     use super::*;
     use crate::access::{Access, Ops};
     use crate::names::NameFilter;
+    use crate::roots::Mount;
     use crate::safe_path::Root;
     use crate::write::{OnConflict, Preconditions, prepare_upload};
 
     fn ctx_for(root: &Path, caller: Caller) -> Ctx {
         Ctx {
-            root: Arc::new(Root::new(root).unwrap()),
+            roots: Arc::new(Roots::single(Root::new(root).unwrap())),
             target_locks: Arc::default(),
             partials: Arc::default(),
             body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
@@ -1770,6 +1812,31 @@ mod tests {
         assert_eq!(scan.registered, 1);
         assert!(registered(&p, &kept));
         assert!(!registered(&p, &trashed));
+    }
+
+    #[test]
+    fn each_root_of_a_scan_has_its_own_cap() {
+        let dir = tempdir();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let mounts = ["A", "B"].map(|name| {
+            fs::create_dir(base.join(name)).unwrap();
+            Mount {
+                name: name.to_string(),
+                root: Root::new(base.join(name)).unwrap(),
+            }
+        });
+        // `A` holds more than the cap, and `B` one leftover partial.
+        for i in 0..20 {
+            fs::write(base.join(format!("A/{i}.txt")), b"x").unwrap();
+        }
+        let leftover = base.join("B/.serv-upload-a.part");
+        fs::write(&leftover, b"x").unwrap();
+        let roots = Roots::with_top(mounts.to_vec());
+
+        let p = partials();
+        let scan = p.scan_roots(&roots, 5);
+        assert_eq!((scan.registered, scan.capped), (1, true));
+        assert!(registered(&p, &leftover));
     }
 
     #[test]

@@ -6,7 +6,11 @@
 //! chunks, so memory follows the chunk size rather than the folder size. The folder is counted
 //! first (`dir_limit::check`) and refused with a 507 when it has more children than the
 //! bound, so the status is decided before the 207 starts.
+//!
+//! The virtual top level of several roots is no folder on disk: [`top`] answers for it, in one
+//! piece, since it holds no more children than there are roots.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -25,10 +29,11 @@ use tokio::sync::mpsc;
 use super::locks::Lock;
 use super::xml::{self, LockView, Owner, PropRequest, Resource};
 use crate::access::{Access, Caller, Ops};
-use crate::api::authz::{self, Asker};
+use crate::api::authz::{self, Asker, Target};
 use crate::files::{etag, mime};
 use crate::names::NameFilter;
-use crate::safe_path::{PathError, Resolved, Root};
+use crate::roots::{Roots, TOP_NAME};
+use crate::safe_path::{PathError, Resolved};
 use crate::state::AppState;
 
 /// Largest PROPFIND body accepted. Real ones are a few hundred bytes.
@@ -63,8 +68,9 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
         Ok(p) => p,
         Err(res) => return res,
     };
-    let resolved = match super::resolve_request(s, &asker, &raw).await {
-        Ok(r) => r,
+    let resolved = match super::resolve_request_target(s, &asker, &raw).await {
+        Ok(Target::Path(r)) => r,
+        Ok(Target::Top) => return top(s, &asker, &raw, depth, &prop).await,
         Err(res) => return res,
     };
 
@@ -110,12 +116,12 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
     let mut res = match dir {
         Some(dir) => {
             let walk = Walk {
-                root: s.root.clone(),
+                roots: s.roots.clone(),
                 names: s.names.clone(),
                 follow_external: s.config.follow_external_symlinks,
                 access: s.access.clone(),
                 caller: asker.caller.clone(),
-                real_dir: s.root.rel_of(&resolved.fs_path).map(Path::to_path_buf),
+                real_dir: s.roots.rel_of(&resolved.fs_path).map(Cow::into_owned),
                 overrides,
                 prop: prop.clone(),
                 parent_href: self_href.clone(),
@@ -135,14 +141,64 @@ pub async fn handle(s: &AppState, req: Request) -> Response {
             multistatus(Body::from(body))
         }
     };
-    // A folder asked for without its slash is answered under the slash form; PROPFIND is
-    // never redirected, because clients resend it as-is.
-    if is_dir
-        && !raw.ends_with('/')
-        && let Ok(v) = HeaderValue::from_str(&self_href)
+    if is_dir {
+        slash_form(&mut res, &raw, &self_href);
+    }
+    res
+}
+
+/// A folder asked for without its slash is answered under the slash form; PROPFIND is never
+/// redirected, because clients resend it as-is.
+fn slash_form(res: &mut Response, raw: &str, self_href: &str) {
+    if !raw.ends_with('/')
+        && let Ok(v) = HeaderValue::from_str(self_href)
     {
         res.headers_mut().insert(header::CONTENT_LOCATION, v);
     }
+}
+
+/// `/dav/` with several roots: a collection called [`TOP_NAME`] which holds, at Depth 1, one
+/// collection per root the caller can read, and is as new as the newest of those.
+async fn top(s: &AppState, asker: &Asker, raw: &str, depth: Depth, prop: &PropRequest) -> Response {
+    let roots = s.roots.clone();
+    let names = s.names.clone();
+    let filter = s.access.read_filter(&asker.caller);
+    let children = tokio::task::spawn_blocking(move || {
+        roots
+            .readable_mounts(&names, &filter)
+            .filter(|(mount, _)| !super::is_probe_name(&mount.name))
+            .map(|(mount, meta)| describe(&meta, &mount.name, None))
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let Ok(children) = children else {
+        return crate::api::path_error(PathError::NotFound);
+    };
+    let newest = children.iter().map(|c| c.mtime).max().unwrap_or(UNIX_EPOCH);
+    let me = Facts {
+        name: TOP_NAME.to_owned(),
+        is_dir: true,
+        len: 0,
+        mtime: newest,
+        created: newest,
+        content_type: String::new(),
+        etag: String::new(),
+    };
+    let self_href = s.config.path_prefix.join(&xml::href("/", true));
+    let locking = Locking::snapshot(s, &asker.caller, raw, depth == Depth::One);
+    let mut body = String::from(xml::MULTISTATUS_OPEN);
+    let me_locks = locking.of(&s.access, &asker.caller, None, true);
+    write(&mut body, &self_href, &me, prop, &me_locks);
+    if depth == Depth::One {
+        for child in &children {
+            let href = format!("{self_href}{}/", xml::encode_segment(&child.name));
+            let locks = locking.of(&s.access, &asker.caller, Some(&child.name), true);
+            write(&mut body, &href, child, prop, &locks);
+        }
+    }
+    body.push_str(xml::MULTISTATUS_CLOSE);
+    let mut res = multistatus(Body::from(body));
+    slash_form(&mut res, raw, &self_href);
     res
 }
 
@@ -206,7 +262,8 @@ fn bad_body(error: xml::BadXml) -> Response {
 fn display_name(s: &AppState, r: &Resolved) -> String {
     match r.rel.trim_matches('/').rsplit('/').next() {
         Some(last) if !last.is_empty() => last.to_owned(),
-        _ => crate::api::info::root_name(&s.root.canon),
+        // Only with one root: the top level of several is never a `Resolved`.
+        _ => crate::api::info::root_name(&s.roots.mounts()[0].root.canon),
     }
 }
 
@@ -321,6 +378,8 @@ struct Locking {
     ops_here: Ops,
     /// Whether the write door is open to the caller at all.
     open: bool,
+    /// Several roots are served, under a top level that takes no lock.
+    has_top: bool,
     /// The locks covering the requested path, nearest first.
     covering: Vec<Held>,
     /// The locks strictly below it (Depth 1 only).
@@ -358,9 +417,15 @@ impl Locking {
             own_folder_ops,
             ops_here,
             open,
+            has_top: s.roots.has_top(),
             covering,
             below,
         }
+    }
+
+    /// Whether `path` is the virtual top level or a root in it, where `LOCK` is refused.
+    fn fixed(&self, path: &Path) -> bool {
+        self.has_top && path.components().nth(1).is_none()
     }
 
     /// The facts for the requested resource (`None`) or for its child `name`. A folder is
@@ -369,6 +434,7 @@ impl Locking {
     fn of(&self, access: &Access, caller: &Caller, child: Option<&str>, is_dir: bool) -> LockFacts {
         let Some(name) = child else {
             let lockable = self.open
+                && !self.key.as_deref().is_some_and(|k| self.fixed(k))
                 && if is_dir {
                     self.ops_here
                 } else {
@@ -398,6 +464,7 @@ impl Locking {
         held.extend(self.covering.iter().filter(|h| h.deep).cloned());
         let own = access.ops(caller, &child_key);
         let lockable = self.open
+            && !self.fixed(&child_key)
             && if is_dir {
                 own
             } else {
@@ -450,7 +517,7 @@ fn multistatus(body: Body) -> Response {
 
 /// What the walker needs, owned so it can move to the blocking thread.
 struct Walk {
-    root: Arc<Root>,
+    roots: Arc<Roots>,
     names: Arc<NameFilter>,
     follow_external: bool,
     access: Arc<Access>,
@@ -514,7 +581,7 @@ fn walk_dir(
             continue;
         };
         let Some((meta, canon)) = crate::api::list::visible(
-            &walk.root,
+            &walk.roots,
             &item.path(),
             ftype.is_symlink(),
             walk.follow_external,
@@ -522,13 +589,17 @@ fn walk_dir(
         ) else {
             continue;
         };
+        let full = item.path();
+        let judged = canon
+            .as_deref()
+            .or_else(|| walk.real_dir.is_none().then_some(full.as_path()));
         if !authz::child_readable(
             &walk.access,
             &walk.caller,
-            &walk.root,
+            &walk.roots,
             walk.real_dir.as_deref(),
             &name,
-            canon.as_deref(),
+            judged,
         ) {
             continue;
         }

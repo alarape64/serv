@@ -9,6 +9,9 @@
 //! [`resolve_quiet`] is the same check for a file served in place of the one asked for
 //! (`index.html`, the `-e` extension, the `--spa` file, `404.html`): a refused file reads as
 //! missing. [`child_readable`] is the filter for one entry of a folder listing.
+//!
+//! With several roots there is also the virtual top level, which is no [`Resolved`]:
+//! [`resolve_target`] is the read check of the routes that can answer for it.
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +20,8 @@ use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 
 use crate::access::{Access, Caller, Op};
-use crate::safe_path::{self, PathError, Resolved, Root};
+use crate::roots::Roots;
+use crate::safe_path::{self, PathError, Resolved};
 use crate::state::AppState;
 
 /// Who is asking, and whether a refusal should open the browser's login dialog.
@@ -104,19 +108,6 @@ enum Blocked {
     Path(PathError),
 }
 
-/// The path as asked, as shown in a refusal: `/` or `/a/b`.
-fn shown(asked: &Path) -> String {
-    let mut out = String::new();
-    for part in asked.components() {
-        out.push('/');
-        out.push_str(&part.as_os_str().to_string_lossy());
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    out
-}
-
 /// The disk half of the read check, as a closure for a blocking thread: resolves `url_path`
 /// and checks the real location (`asked` is the path as asked, already checked).
 fn check(
@@ -125,19 +116,20 @@ fn check(
     url_path: &str,
     asked: PathBuf,
 ) -> impl FnOnce() -> Result<Resolved, Blocked> + Send + 'static {
-    let root = s.root.clone();
+    let roots = s.roots.clone();
     let opts = s.resolve_opts();
     let access = s.access.clone();
     let caller = caller.clone();
     let url_path = url_path.to_owned();
-    move || match safe_path::resolve(&root, &url_path, &opts) {
-        Ok(resolved) => match root.rel_of(&resolved.fs_path) {
-            // A target outside the root (`--follow-external-symlinks`): the asked path counted.
-            Some(real) if !access.can(&caller, real, Op::Read) => Err(Blocked::Denied),
+    move || match roots.resolve(&url_path, &opts) {
+        Ok(resolved) => match roots.rel_of(&resolved.fs_path) {
+            // A target outside every root (`--follow-external-symlinks`): the asked path
+            // counted. One in another root is judged by that root's rules.
+            Some(real) if !access.can(&caller, &real, Op::Read) => Err(Blocked::Denied),
             _ => Ok(resolved),
         },
         Err(PathError::NotFound) => {
-            if denied_when_missing(&access, &caller, &root, &asked) {
+            if denied_when_missing(&access, &caller, &roots, &asked) {
                 Err(Blocked::Denied)
             } else {
                 Err(Blocked::Path(PathError::NotFound))
@@ -153,14 +145,25 @@ fn check(
 pub(crate) fn denied_when_missing(
     access: &Access,
     caller: &Caller,
-    root: &Root,
+    roots: &Roots,
     asked: &Path,
 ) -> bool {
-    if access.rule_count() < 2 || root.file.is_some() {
+    if access.rule_count() < 2 || roots.file().is_some() {
         return false;
     }
-    match safe_path::real_of_new(root, &root.canon.join(asked)) {
+    // No filesystem path: the top level itself, or a name that is no root.
+    let Some(target) = roots.fs_path(asked) else {
+        return false;
+    };
+    match roots.real_of_new(&target) {
         Ok(real) => !access.can(caller, &real, Op::Read),
+        // Under a file, say. With a top level that file may be in another root, reached by a
+        // link, so the deepest thing that is there decides.
+        Err(_) if roots.has_top() => target
+            .ancestors()
+            .find_map(|path| std::fs::canonicalize(path).ok())
+            .and_then(|canon| roots.rel_of(&canon).map(|real| real.into_owned()))
+            .is_some_and(|real| !access.can(caller, &real, Op::Read)),
         Err(_) => false,
     }
 }
@@ -178,10 +181,10 @@ pub async fn resolve_read(
 ) -> Result<Resolved, ReadError> {
     let asked = safe_path::asked(url_path, &s.names).map_err(ReadError::Path)?;
     if !s.access.can(&asker.caller, &asked, Op::Read) {
-        let message = format!("read is not allowed at {}", shown(&asked));
+        let message = format!("read is not allowed at {}", safe_path::virtual_path(&asked));
         return Err(ReadError::Denied(refuse(s, asker, message)));
     }
-    let message = format!("read is not allowed at {}", shown(&asked));
+    let message = format!("read is not allowed at {}", safe_path::virtual_path(&asked));
     let work = check(s, &asker.caller, url_path, asked);
     match tokio::task::spawn_blocking(work).await {
         Ok(Ok(resolved)) => Ok(resolved),
@@ -189,6 +192,33 @@ pub async fn resolve_read(
         Ok(Err(Blocked::Path(e))) => Err(ReadError::Path(e)),
         Err(_) => Err(ReadError::Path(PathError::NotFound)),
     }
+}
+
+/// What a read route that can answer for the top level was asked for.
+#[derive(Debug)]
+// Returned once per request and matched at once, so boxing would only add an allocation.
+#[allow(clippy::large_enum_variant)]
+pub enum Target {
+    /// The virtual top level of several roots. It is no [`Resolved`]: nothing on disk is it.
+    Top,
+    Path(Resolved),
+}
+
+/// [`resolve_read`], or [`Target::Top`] for the top level, which needs `read` at `/`. With one
+/// root `/` is the served folder, a [`Target::Path`].
+pub async fn resolve_target(
+    s: &AppState,
+    asker: &Asker,
+    url_path: &str,
+) -> Result<Target, ReadError> {
+    if !s.roots.is_top(url_path) {
+        return resolve_read(s, asker, url_path).await.map(Target::Path);
+    }
+    if !s.access.can(&asker.caller, Path::new(""), Op::Read) {
+        let message = "read is not allowed at /".to_string();
+        return Err(ReadError::Denied(refuse(s, asker, message)));
+    }
+    Ok(Target::Top)
 }
 
 /// The same check for a file opened in place of the one asked for. `None` when the file is
@@ -205,26 +235,31 @@ pub async fn resolve_quiet(s: &AppState, caller: &Caller, url_path: &str) -> Opt
     }
 }
 
-/// Whether `caller` may read the canonical path `canon`. A path outside the root is readable:
-/// only `--follow-external-symlinks` leads there, and the path as asked has already been checked.
+/// Whether `caller` may read the canonical path `canon`. A path outside every root is
+/// readable: only `--follow-external-symlinks` leads there, and the path as asked has already been checked.
 pub fn can_read_canon(s: &AppState, caller: &Caller, canon: &Path) -> bool {
-    match s.root.rel_of(canon) {
-        Some(real) => s.access.can(caller, real, Op::Read),
+    match s.roots.rel_of(canon) {
+        Some(real) => s.access.can(caller, &real, Op::Read),
         None => true,
     }
 }
 
 /// Whether one entry of a folder the caller can already read belongs in its listing.
 ///
-/// `real_parent` is the folder's real root-relative location (`None` when it is outside the
-/// root, where everything is readable). A plain file takes its folder's answer, which is
-/// already `true`, since rules are per folder. A real child folder is judged at
-/// `real_parent/name`. A symlink is judged at its target's real location (`link_target`, a
-/// canonical path; one outside the root is readable). With one rule, the answer is always yes.
+/// `real_parent` is the folder's real root-relative location, virtual with a top level. A
+/// plain file takes its folder's answer, which is already `true`, since rules are per folder. A
+/// real child folder is judged at `real_parent/name`. A symlink is judged at its target's real
+/// location (`link_target`, a canonical path; one outside every root is readable). With one
+/// rule, the answer is always yes.
+///
+/// `real_parent` is `None` for a folder outside every root. With one root everything there is
+/// readable. With a top level such a folder can hold roots, and links back into them, so the
+/// caller passes the canonical path of every entry as `link_target`, and one inside a root is
+/// judged by that root's rules.
 pub fn child_readable(
     access: &Access,
     caller: &Caller,
-    root: &Root,
+    roots: &Roots,
     real_parent: Option<&Path>,
     name: &str,
     link_target: Option<&Path>,
@@ -232,15 +267,16 @@ pub fn child_readable(
     if access.rule_count() < 2 {
         return true;
     }
-    let Some(real_parent) = real_parent else {
+    if real_parent.is_none() && !roots.has_top() {
         return true;
-    };
-    match link_target {
-        Some(target) => match root.rel_of(target) {
-            Some(real) => access.can(caller, real, Op::Read),
+    }
+    match (link_target, real_parent) {
+        (Some(target), _) => match roots.rel_of(target) {
+            Some(real) => access.can(caller, &real, Op::Read),
             None => true,
         },
-        None => access.can(caller, &real_parent.join(name), Op::Read),
+        (None, Some(real_parent)) => access.can(caller, &real_parent.join(name), Op::Read),
+        (None, None) => true,
     }
 }
 
@@ -274,7 +310,7 @@ pub fn sandbox_file(s: &AppState, file: &Resolved, content_type: &str) -> bool {
     sandbox_for(
         s,
         Path::new(asked),
-        s.root.rel_of(&file.fs_path),
+        s.roots.rel_of(&file.fs_path).as_deref(),
         content_type,
     )
 }
@@ -571,7 +607,7 @@ mod tests {
         let tmp = tree();
         let outside = tempfile::tempdir().unwrap();
         let s = state(&tmp);
-        let root = &s.root;
+        let root = &s.roots;
         let access = &s.access;
         let canon = |p: &str| fs::canonicalize(tmp.path().join(p)).unwrap();
         let bob = bob();
@@ -647,7 +683,7 @@ mod tests {
         assert!(child_readable(
             &s.access,
             &Caller::Anonymous,
-            &s.root,
+            &s.roots,
             Some(Path::new("")),
             "private",
             Some(&target),

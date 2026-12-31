@@ -6,7 +6,9 @@
 //! [`write::prepare_upload`], a part file the content is copied into (under a [`PartGuard`], so
 //! an error or a vanished client leaves nothing behind) and [`write::finish_upload`]. So
 //! `--upload-mode`, hidden and reserved names, the per-folder rules and atomic placement are
-//! exactly those of an upload.
+//! exactly those of an upload. With several roots the source and the destination may be in two of
+//! them, on different filesystems too: each file is written in its destination folder. Nothing is
+//! copied into the top level.
 //!
 //! The handler refuses before it touches the disk: the guards, the probe and reserved names, the
 //! `Depth` and `Overwrite` headers, a symlink source, `read` on the source (as asked and for
@@ -29,6 +31,7 @@
 //! failure of the top entry itself is a plain error status. 201 when the destination is new, 204
 //! when it was replaced.
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
@@ -85,6 +88,7 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
     let dest = door::destination(s, headers)?;
     // These come before the lock gate, whose path check would answer a 404 for them.
     door::refuse_probe(&dest, true)?;
+    door::refuse_top(s, &dest)?;
     let (dest_parent, dest_name) = door::split(&dest)?;
     door::refuse_reserved(&dest, &dest_name)?;
     let deep = match door::depth(headers)? {
@@ -110,7 +114,7 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
     if resolved.is_symlink {
         return Err(forbidden("COPY never follows symlinks"));
     }
-    let Some(real) = s.root.rel_of(&resolved.fs_path).map(Path::to_path_buf) else {
+    let Some(real) = s.roots.rel_of(&resolved.fs_path).map(Cow::into_owned) else {
         return Err(forbidden("the source is outside the shared folder"));
     };
     if dest_key.starts_with(&src_key) || src_key.starts_with(&dest_key) {
@@ -400,6 +404,7 @@ fn preflight(ctx: &Ctx, op: Op, parent_raw: &str, name: &str) -> WriteResult<Par
         None => {}
     }
     let asked = safe_path::asked(parent_raw, &ctx.names)?;
+    ctx.check_not_top(&asked)?;
     ctx.check_reserved(&asked, name)?;
     if !ctx.access.can(&ctx.caller, &asked, op) {
         return Err(denied(op, &asked));
@@ -408,12 +413,12 @@ fn preflight(ctx: &Ctx, op: Op, parent_raw: &str, name: &str) -> WriteResult<Par
         names: ctx.names.clone(),
         follow_external_symlinks: false,
     };
-    let dir = safe_path::resolve(&ctx.root, parent_raw, &opts)?;
+    let dir = ctx.roots.resolve(parent_raw, &opts)?;
     let real = ctx
-        .root
+        .roots
         .rel_of(&dir.fs_path)
         .ok_or(WriteError::Path(safe_path::PathError::Forbidden))?
-        .to_path_buf();
+        .into_owned();
     // Before the kind is looked at: through a link into a folder without the operation, a file,
     // a folder and a missing name must read the same.
     if !ctx.access.can(&ctx.caller, &real, op) {
@@ -451,7 +456,7 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
         Err(e)
     })?;
     let target = parent.fs.join(&job.dest_name);
-    safe_path::check_cache_target(&ctx.root, &ctx.names, &target)?;
+    ctx.roots.check_cache_target(&ctx.names, &target)?;
     // Whatever links the names went through, the destination may not sit inside the source. A
     // copy that replaces may not hold it either; the other modes remove nothing, so there a
     // target that is the source, or holds it, is only a taken name.
@@ -469,9 +474,8 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
     let existing = if job.on_taken == OnTaken::Number {
         None
     } else {
-        match Folder::open(&ctx.root.canon, &ctx.root.canon.join(&parent.real))?
-            .lstat(OsStr::new(&job.dest_name))
-        {
+        let dir = ctx.fs_path(&parent.real)?;
+        match Folder::open(ctx.base(&dir)?, &dir)?.lstat(OsStr::new(&job.dest_name)) {
             Ok(m) => Some(m),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
@@ -625,7 +629,8 @@ fn taken_since(on_taken: OnTaken, e: WriteError) -> WriteError {
 
 /// Makes the folder `name` in `parent`, or the first free `name (n)`, and returns its entry.
 fn mkdir_numbered(ctx: &Ctx, parent: &Parent, parent_raw: &str, name: &str) -> WriteResult<Entry> {
-    let holder = Folder::open(&ctx.root.canon, &ctx.root.canon.join(&parent.real))?;
+    let real = ctx.fs_path(&parent.real)?;
+    let holder = Folder::open(ctx.base(&real)?, &real)?;
     for n in 0..=write::MAX_COPIES {
         let candidate = if n == 0 {
             name.to_owned()
@@ -665,7 +670,7 @@ fn children(ctx: &Ctx, dir: &Dir, skip_probes: bool) -> io::Result<Vec<Child>> {
         };
         let is_link = ftype.is_symlink();
         let Some((meta, canon)) = crate::api::list::visible(
-            &ctx.root,
+            &ctx.roots,
             &item.path(),
             is_link,
             ctx.follow_external,
@@ -676,7 +681,7 @@ fn children(ctx: &Ctx, dir: &Dir, skip_probes: bool) -> io::Result<Vec<Child>> {
         if !authz::child_readable(
             &ctx.access,
             &ctx.caller,
-            &ctx.root,
+            &ctx.roots,
             Some(&dir.real),
             &name,
             canon.as_deref(),
@@ -764,7 +769,8 @@ fn count_tree(
 /// Whether the folder `dir.fs` still resolves to its real place under the root, with no link on
 /// the way that was swapped in since it was listed.
 fn is_at_real(ctx: &Ctx, dir: &Dir) -> bool {
-    fs::canonicalize(&dir.fs).is_ok_and(|c| c == ctx.root.canon.join(&dir.real))
+    fs::canonicalize(&dir.fs)
+        .is_ok_and(|c| ctx.roots.fs_path(&dir.real).is_some_and(|real| c == real))
 }
 
 /// Why an entry below the top didn't copy, for [`Failure::message`].
@@ -1093,7 +1099,8 @@ type Held = ();
 /// a folder that is gone is an error.
 #[cfg(unix)]
 fn hold(ctx: &Ctx, dir: &Dir) -> WriteResult<Held> {
-    Folder::open(&ctx.root.canon, &ctx.root.canon.join(&dir.real))
+    let real = ctx.fs_path(&dir.real)?;
+    Folder::open(ctx.base(&real)?, &real)
 }
 
 /// Off Unix the walk's `is_at_real` checks are what keeps the folder where it was listed.
@@ -1106,8 +1113,8 @@ fn hold(_: &Ctx, _: &Dir) -> WriteResult<Held> {
 /// without following a link and the file is opened in it.
 #[cfg(unix)]
 fn open_source(ctx: &Ctx, src: &Source) -> WriteResult<fs::File> {
-    let path = ctx.root.canon.join(&src.real);
-    let (folder, name) = Folder::open_parent(&ctx.root.canon, &path)?;
+    let path = ctx.fs_path(&src.real)?;
+    let (folder, name) = Folder::open_parent(ctx.base(&path)?, &path)?;
     open_in(&folder, name, false)
 }
 
@@ -1219,11 +1226,12 @@ mod tests {
     use super::*;
     use crate::access::{Access, Caller, Ops};
     use crate::names::{NameFilter, is_upload_temp};
+    use crate::roots::Roots;
     use crate::safe_path::Root;
 
     fn ctx_for(dir: &Path) -> Ctx {
         Ctx {
-            root: Arc::new(Root::new(dir).unwrap()),
+            roots: Arc::new(Roots::single(Root::new(dir).unwrap())),
             target_locks: Arc::default(),
             partials: Arc::default(),
             body_idle_timeout: crate::server::BODY_IDLE_TIMEOUT,
@@ -1248,7 +1256,7 @@ mod tests {
 
     /// A copy of `/src` to `/dst`, both at the root.
     fn job(ctx: Ctx, limits: Limits) -> Job {
-        let fs = ctx.root.canon.join("src");
+        let fs = ctx.canon().join("src");
         Job {
             src: Source {
                 fs,
@@ -1465,7 +1473,7 @@ mod tests {
     #[cfg(unix)]
     fn held_dir(ctx: &Ctx, rel: &str) -> (Held, Dir) {
         let dir = Dir {
-            fs: ctx.root.canon.join(rel),
+            fs: ctx.canon().join(rel),
             real: PathBuf::from(rel),
             asked: PathBuf::from(rel),
             dest_raw: "/dst".into(),
@@ -2004,7 +2012,7 @@ mod tests {
         let mut j = job(ctx, Limits::default());
         // By components: a `/` doesn't separate in the verbatim paths of Windows.
         let rel: PathBuf = Path::new(src).components().collect();
-        let fs = j.ctx.root.canon.join(&rel);
+        let fs = j.ctx.canon().join(&rel);
         j.src = Source {
             is_dir: fs.is_dir(),
             fs,

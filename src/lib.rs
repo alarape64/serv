@@ -20,6 +20,7 @@ pub mod livereload;
 pub mod media;
 pub mod names;
 pub mod prefix;
+pub mod roots;
 pub mod safe_path;
 pub mod search;
 pub mod server;
@@ -83,9 +84,13 @@ pub async fn run(mut config: Config) -> Result<()> {
     config.address = bound_addrs(&listeners)?;
     anyhow::ensure!(!listeners.is_empty(), "no listener was bound");
     let port = first_tcp_addr(&listeners)?.map(|a| a.port());
-    let root = std::fs::canonicalize(&config.root)?;
+    let roots = config.roots()?;
     // The port is unused when no IP address is bound.
-    banner::print(&config, &root, port.unwrap_or(0));
+    if roots.has_top() {
+        banner::print_roots(&config, roots.mounts(), port.unwrap_or(0));
+    } else {
+        banner::print(&config, &roots.mounts()[0].root.canon, port.unwrap_or(0));
+    }
     if let Some(path) = &config.open {
         match open_url(&config, port, path) {
             Some(url) => {
@@ -175,10 +180,10 @@ async fn serve_with_shutdown<L: Into<Listener>>(
     }
     // Leftovers of an earlier run go whatever the rules say. Writes can leave partial uploads
     // or displaced folders, so a writable tree also needs periodic sweeps.
-    let sweeper = state.root.file.is_none().then(|| {
+    let sweeper = state.roots.file().is_none().then(|| {
         tokio::spawn(write::partial::run_sweeper(
             state.partials.clone(),
-            state.root.canon.clone(),
+            state.roots.clone(),
             state.config.upload_expiry(),
             state.access.any_write(),
         ))
@@ -189,8 +194,8 @@ async fn serve_with_shutdown<L: Into<Listener>>(
     let purger = state
         .config
         .trash()
-        .filter(|_| state.root.file.is_none())
-        .map(|expiry| tokio::spawn(write::trash::run_purger(state.root.canon.clone(), expiry)));
+        .filter(|_| state.roots.file().is_none())
+        .map(|expiry| tokio::spawn(write::trash::run_purger(state.roots.clone(), expiry)));
     let app = app(state);
     // One signal future, cloned per listener, so the grace timer below starts on the same signal.
     let signal = shutdown.wait().shared();
