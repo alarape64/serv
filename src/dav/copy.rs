@@ -135,8 +135,6 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
             real,
             asked: src_key,
             is_dir: resolved.is_dir(),
-            #[cfg(unix)]
-            stat: Some((&resolved.meta).into()),
         },
         dest_parent,
         dest_name,
@@ -153,7 +151,11 @@ async fn run(s: &AppState, req: Request) -> Result<Response, Response> {
         cancel,
     };
     let locks = s.locks.clone();
-    match api_fs::blocking(move || copy_with(&job, || locks.forget_tree(&dest_key))).await {
+    match api_fs::blocking(move || {
+        copy_with(&job, Some(&resolved.meta), || locks.forget_tree(&dest_key))
+    })
+    .await
+    {
         Ok(out) => Ok(respond(s, out)),
         Err(e @ WriteError::Conflict(COPY_BYTES_EXCEEDED)) => Err(json_error(
             status_of(&e),
@@ -220,6 +222,18 @@ impl Default for Limits {
 }
 
 /// The entry being copied, found without following its last component.
+///
+/// ```
+/// use serv::dav::copy::Source;
+///
+/// let source = Source {
+///     fs: std::env::current_dir().unwrap().canonicalize().unwrap().join("notes.txt"),
+///     real: "notes.txt".into(),
+///     asked: "notes.txt".into(),
+///     is_dir: false,
+/// };
+/// assert_eq!(source.fs.file_name().unwrap(), "notes.txt");
+/// ```
 #[derive(Debug, Clone)]
 pub struct Source {
     /// Where it really is on disk.
@@ -229,8 +243,6 @@ pub struct Source {
     /// Its path as asked, root-relative.
     pub asked: PathBuf,
     pub is_dir: bool,
-    #[cfg(unix)]
-    pub(crate) stat: Option<write::Stat>,
 }
 
 /// What a copy does when the destination's name is taken.
@@ -443,10 +455,19 @@ fn preflight(ctx: &Ctx, op: Op, parent_raw: &str, name: &str) -> WriteResult<Par
 /// Copies `job.src` to its destination. Errors are those of the top entry; what fails below it
 /// is in [`Outcome::failures`].
 pub fn copy(job: &Job) -> WriteResult<Outcome> {
-    copy_with(job, || {})
+    copy_with(job, None, || {})
 }
 
-fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
+/// Use the metadata captured during source resolution for the HTTP API.
+pub(crate) fn copy_checked(job: &Job, source_meta: &fs::Metadata) -> WriteResult<Outcome> {
+    copy_with(job, Some(source_meta), || {})
+}
+
+fn copy_with(
+    job: &Job,
+    source_meta: Option<&fs::Metadata>,
+    on_remove: impl FnOnce(),
+) -> WriteResult<Outcome> {
     let ctx = &job.ctx;
     let src = &job.src;
     let create = if src.is_dir { Op::Mkdir } else { Op::Upload };
@@ -532,7 +553,7 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
     // cancel, or a copy that fails partway, leaves the folder there.
     let staged = if !src.is_dir && existing.as_ref().is_some_and(|m| m.is_dir()) {
         let up = write::prepare_over_folder(ctx, &job.dest_parent, &job.dest_name)?;
-        let open = || open_source(ctx, src);
+        let open = || open_source(ctx, src, source_meta);
         Some(stage_file(job, up, open, &job.cancel, None)?)
     } else {
         None
@@ -544,7 +565,7 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
             return Err(WriteError::Conflict(CANCELLED));
         }
         if !src.is_dir && staged.is_none() {
-            let file = open_source(ctx, src)?;
+            let file = open_source(ctx, src, source_meta)?;
             check_size(file.metadata()?.len(), job.max_upload)?;
             checked = Some(file);
         }
@@ -581,7 +602,7 @@ fn copy_with(job: &Job, on_remove: impl FnOnce()) -> WriteResult<Outcome> {
             };
             copy_file(
                 job,
-                || checked.map_or_else(|| open_source(ctx, src), Ok),
+                || checked.map_or_else(|| open_source(ctx, src, source_meta), Ok),
                 &job.dest_parent,
                 &job.dest_name,
                 on_conflict,
@@ -1126,10 +1147,15 @@ fn hold(_: &Ctx, _: &Dir) -> WriteResult<Held> {
 /// Opens the regular file the copy was asked for, which is not a link: its folder is opened
 /// without following a link and the file is opened in it.
 #[cfg(unix)]
-fn open_source(ctx: &Ctx, src: &Source) -> WriteResult<fs::File> {
+fn open_source(
+    ctx: &Ctx,
+    src: &Source,
+    source_meta: Option<&fs::Metadata>,
+) -> WriteResult<fs::File> {
     let path = ctx.fs_path(&src.real)?;
     let (folder, name) = Folder::open_parent(ctx.base(&path)?, &path)?;
-    open_in(&folder, name, &path, src.stat.as_ref(), false)
+    let expected = source_meta.map(write::Stat::from);
+    open_in(&folder, name, &path, expected.as_ref(), false)
 }
 
 /// Opens a file the walk listed as a regular file, in the folder it was listed in. A link or a
@@ -1186,7 +1212,7 @@ fn open_in(
 
 /// Open the checked canonical location using the same handle validation as raw reads.
 #[cfg(not(unix))]
-fn open_source(_: &Ctx, src: &Source) -> WriteResult<fs::File> {
+fn open_source(_: &Ctx, src: &Source, _: Option<&fs::Metadata>) -> WriteResult<fs::File> {
     open_path(&src.fs, false)
 }
 
@@ -1265,8 +1291,6 @@ mod tests {
                 real: PathBuf::from("src"),
                 asked: PathBuf::from("src"),
                 is_dir: true,
-                #[cfg(unix)]
-                stat: None,
             },
             ctx,
             dest_parent: "/".into(),
@@ -1588,6 +1612,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn copy_checks_the_resolved_file_identity_before_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        put(tmp.path(), "src/a.txt", "checked");
+        fs::create_dir(tmp.path().join("dst")).unwrap();
+        let job = job_of(
+            ctx_for(tmp.path()),
+            "src/a.txt",
+            "dst",
+            "copy.txt",
+            OnTaken::Conflict,
+        );
+        let meta = fs::metadata(&job.src.fs).unwrap();
+        fs::rename(&job.src.fs, tmp.path().join("moved.txt")).unwrap();
+        put(tmp.path(), "src/a.txt", "replacement");
+
+        assert!(matches!(
+            copy_checked(&job, &meta),
+            Err(WriteError::Conflict(CHANGED))
+        ));
+        assert!(!tmp.path().join("dst/copy.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn copy_checks_the_listed_file_identity() {
         let tmp = tempfile::tempdir().unwrap();
         put(tmp.path(), "src/a.txt", "checked");
@@ -1645,10 +1693,9 @@ mod tests {
             real: PathBuf::from("src/a"),
             asked: PathBuf::from("src/a"),
             is_dir: false,
-            stat: Some(kids[0].stat),
         };
         assert!(matches!(
-            open_source(&ctx, &src),
+            open_source(&ctx, &src, None),
             Err(WriteError::Forbidden(_))
         ));
         assert_eq!(read(tmp.path(), "outside/secret"), "secret");
@@ -1808,7 +1855,7 @@ mod tests {
         let mut j = job(ctx_for(tmp.path()), Limits::default());
         j.src.is_dir = false;
         // The client goes away just as the folder has been removed.
-        let out = copy_with(&j, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
+        let out = copy_with(&j, None, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
         assert!(out.replaced);
         assert_eq!(read(tmp.path(), "dst"), "new");
         assert_eq!(root_names(tmp.path()), ["dst", "src"]);
@@ -1823,7 +1870,7 @@ mod tests {
         std::os::unix::fs::symlink("linked", tmp.path().join("dst")).unwrap();
         let mut j = job(ctx_for(tmp.path()), Limits::default());
         j.src.is_dir = false;
-        copy_with(&j, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
+        copy_with(&j, None, || j.cancel.store(true, Ordering::Relaxed)).unwrap();
         assert!(
             fs::symlink_metadata(tmp.path().join("dst"))
                 .unwrap()
@@ -2137,8 +2184,6 @@ mod tests {
         let fs = j.ctx.canon().join(&rel);
         j.src = Source {
             is_dir: fs.is_dir(),
-            #[cfg(unix)]
-            stat: fs::metadata(&fs).ok().as_ref().map(write::Stat::from),
             fs,
             real: rel.clone(),
             asked: rel,

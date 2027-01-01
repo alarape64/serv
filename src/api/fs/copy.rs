@@ -122,8 +122,6 @@ async fn run(s: &AppState, req: Request, limits: Limits) -> Result<Response, Res
         ctx: ctx(s, asker.caller.clone()),
         src: Source {
             is_dir: resolved.is_dir(),
-            #[cfg(unix)]
-            stat: Some((&resolved.meta).into()),
             fs: resolved.fs_path,
             real,
             asked,
@@ -143,7 +141,7 @@ async fn run(s: &AppState, req: Request, limits: Limits) -> Result<Response, Res
         skip_probes: false,
         cancel,
     };
-    let out = blocking(move || copy::copy(&job))
+    let out = blocking(move || copy::copy_checked(&job, &resolved.meta))
         .await
         .map_err(|e| copy_error(s, &asker, e))?;
     Ok(answer(out))
