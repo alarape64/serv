@@ -218,6 +218,27 @@ fn dependency_checks_gate_ci() {
 }
 
 #[test]
+fn dist_verification_changes_select_workflow_tests() {
+    let ci = include_str!("../.github/workflows/ci.yml").replace("\r\n", "\n");
+    let (_, filters) = ci
+        .split_once("\n            workflows:\n")
+        .expect("workflows filter");
+    let paths: Vec<_> = filters
+        .lines()
+        .map_while(|line| line.strip_prefix("              - "))
+        .collect();
+    for path in ["'scripts/install-dist.sh'", "'scripts/dist-*.sha256'"] {
+        assert!(
+            paths.contains(&path),
+            "{path} must trigger the workflow tests"
+        );
+    }
+    assert!(ci.contains("WORKFLOWS: ${{ steps.filter.outputs.workflows }}"));
+    assert!(ci.contains("elif any \"$WEB\" \"$WORKFLOWS\"; then"));
+    assert!(ci.contains("if: needs.changes.outputs.test-os != '[]'"));
+}
+
+#[test]
 fn dependabot_covers_each_package_ecosystem() {
     let text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
