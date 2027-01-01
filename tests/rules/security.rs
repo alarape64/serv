@@ -23,6 +23,7 @@ struct Probe {
     url: String,
     accept: Option<&'static str>,
     depth: Option<&'static str>,
+    destination: Option<&'static str>,
 }
 
 fn probe(name: &str, method: &'static str, url: String) -> Probe {
@@ -32,6 +33,7 @@ fn probe(name: &str, method: &'static str, url: String) -> Probe {
         url,
         accept: None,
         depth: None,
+        destination: None,
     }
 }
 
@@ -44,6 +46,10 @@ impl Probe {
         self.depth = Some(v);
         self
     }
+    fn destination(mut self, v: &'static str) -> Probe {
+        self.destination = Some(v);
+        self
+    }
 }
 
 async fn send(srv: &TestServer, p: &Probe, who: Who) -> reqwest::Response {
@@ -54,6 +60,9 @@ async fn send(srv: &TestServer, p: &Probe, who: Who) -> reqwest::Response {
     }
     if let Some(v) = p.depth {
         req = req.header("depth", v);
+    }
+    if let Some(v) = p.destination {
+        req = req.header("destination", v);
     }
     req.send().await.expect("send")
 }
@@ -338,6 +347,74 @@ async fn a_missing_path_below_a_link_into_a_private_folder_is_refused_not_404() 
         assert_eq!(bob.status(), 403, "{} as bob", p.name);
         let alice = send(&srv, p, Some(ALICE)).await;
         assert_eq!(alice.status(), 404, "{} as alice", p.name);
+    }
+}
+
+/// The twin of `a_link_into_another_root_never_tells_which_names_exist`, for one served
+/// folder: below a link into a closed folder, no read route says which names are there, not
+/// even for a path that runs on past a file or a broken link.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_below_a_link_into_a_private_folder_answers_the_same_whether_it_exists() {
+    // A name that is there, one like it that isn't, and whether a caller who can read there
+    // finds nothing at the first.
+    let pairs = [
+        ("s.txt", "nope.txt", false),
+        ("sub", "gone", false),
+        ("s.txt/y", "nope.txt/y", true),
+        ("sub/deep.txt/y", "sub/nope.txt/y", true),
+        ("dangling", "nope", true),
+        ("dangling/y", "nope/y", true),
+    ];
+    // Every read route that takes a path, the two WebDAV write verbs that run the read check on
+    // their path or source, and whether it is the search. Bob may write in `/people/bob`, which
+    // gets those two past the write guards.
+    let probes = |path: &str| {
+        let mut all = file_probes(path, path, path, path, path);
+        all.extend(dir_probes(path));
+        let url = format!("/dav/{path}");
+        all.push(probe("dav PROPPATCH", "PROPPATCH", url.clone()));
+        all.push(probe("dav COPY", "COPY", url).destination("/dav/people/bob/copy"));
+        let mut all: Vec<_> = all.into_iter().map(|p| (p, false)).collect();
+        let url = format!("/__serv/api/search?q=txt&path=/{path}");
+        all.push((probe("search", "GET", url), true));
+        all
+    };
+    for follow in [false, true] {
+        let outside = tempfile::tempdir().unwrap();
+        let srv = tree(move |c| c.follow_external_symlinks = follow).await;
+        symlink("no-such-target", srv.path("private/dangling")).unwrap();
+        let mut links = vec!["pub/dlink"];
+        if follow {
+            // The same folder again, through a folder outside the served one.
+            symlink(srv.path("private"), outside.path().join("back")).unwrap();
+            symlink(outside.path(), srv.path("pub/out")).unwrap();
+            links.push("pub/out/back");
+        }
+        for link in links {
+            for (there, absent, missing) in pairs {
+                let have = probes(&format!("{link}/{there}"));
+                let miss = probes(&format!("{link}/{absent}"));
+                for ((have, search), (miss, _)) in have.iter().zip(&miss) {
+                    let what = format!("{} {link}/{there} ({follow})", have.name);
+                    for (who, refused) in [(None, 401), (Some(BOB), 403)] {
+                        let a = send(&srv, have, who).await;
+                        let b = send(&srv, miss, who).await;
+                        // A search of a closed folder is an empty answer, not an error.
+                        let status = if *search { 200 } else { refused };
+                        assert_eq!(a.status(), status, "{what} {who:?}");
+                        assert_eq!(b.status(), status, "{what} {who:?}, missing");
+                        let a = a.text().await.unwrap().replace(there, "NAME");
+                        let b = b.text().await.unwrap().replace(absent, "NAME");
+                        assert_eq!(a, b, "{what} {who:?}");
+                    }
+                    if missing {
+                        let res = send(&srv, have, Some(ALICE)).await;
+                        assert_eq!(res.status(), 404, "{what} as alice");
+                    }
+                }
+            }
+        }
     }
 }
 

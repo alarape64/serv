@@ -139,9 +139,11 @@ fn check(
     }
 }
 
-/// A missing path under a link into a folder the caller can't read must answer as a refusal,
-/// not a 404: a 404 would show which names exist there. Only with more than one rule, and never
-/// for a root that is one file.
+/// A path that finds nothing under a link into a folder the caller can't read must answer as a
+/// refusal, not a 404: a 404 would show which names exist there. That is a missing name, and
+/// also anything else that can't be resolved: a path that runs on past a file, reaches a broken
+/// link or a link loop, goes into a folder serv can't open or holds a name that is too long.
+/// Only with more than one rule, and never for a root that is one file.
 pub(crate) fn denied_when_missing(
     access: &Access,
     caller: &Caller,
@@ -157,14 +159,14 @@ pub(crate) fn denied_when_missing(
     };
     match roots.real_of_new(&target) {
         Ok(real) => !access.can(caller, &real, Op::Read),
-        // Under a file, say. With a top level that file may be in another root, reached by a
-        // link, so the deepest thing that is there decides.
-        Err(_) if roots.has_top() => target
+        // Any other failure to resolve: past a file, a broken link, a loop, a folder serv can't
+        // open. The path may lead into a closed folder, or with a top level another root,
+        // through a link, so the deepest ancestor that does resolve decides.
+        Err(_) => target
             .ancestors()
             .find_map(|path| std::fs::canonicalize(path).ok())
             .and_then(|canon| roots.rel_of(&canon).map(|real| real.into_owned()))
             .is_some_and(|real| !access.can(caller, &real, Op::Read)),
-        Err(_) => false,
     }
 }
 
@@ -252,10 +254,10 @@ pub fn can_read_canon(s: &AppState, caller: &Caller, canon: &Path) -> bool {
 /// location (`link_target`, a canonical path; one outside every root is readable). With one
 /// rule, the answer is always yes.
 ///
-/// `real_parent` is `None` for a folder outside every root. With one root everything there is
-/// readable. With a top level such a folder can hold roots, and links back into them, so the
-/// caller passes the canonical path of every entry as `link_target`, and one inside a root is
-/// judged by that root's rules.
+/// `real_parent` is `None` for a folder outside every root. Such a folder can hold links back
+/// into a root, and roots themselves, so every entry is judged by its canonical path: the
+/// caller passes it as `link_target`, link or not, and one inside a root is judged by that
+/// root's rules.
 pub fn child_readable(
     access: &Access,
     caller: &Caller,
@@ -265,9 +267,6 @@ pub fn child_readable(
     link_target: Option<&Path>,
 ) -> bool {
     if access.rule_count() < 2 {
-        return true;
-    }
-    if real_parent.is_none() && !roots.has_top() {
         return true;
     }
     match (link_target, real_parent) {
@@ -536,6 +535,66 @@ mod tests {
         assert!(matches!(r, Err(ReadError::Denied(_))));
     }
 
+    /// Who may not read `/private`: each caller gets the refusal there, and a user who may
+    /// gets a 404. With one rule there is nothing to refuse.
+    #[cfg(unix)]
+    async fn refused_past_the_closed_link(tmp: &TempDir, path: &str) {
+        let mut s = state(tmp);
+        for caller in [bob(), Caller::Anonymous] {
+            let r = resolve_read(&s, &asker(caller.clone()), path).await;
+            assert!(matches!(r, Err(ReadError::Denied(_))), "{path} {caller:?}");
+        }
+        let r = resolve_read(&s, &asker(alice()), path).await;
+        assert!(
+            matches!(r, Err(ReadError::Path(PathError::NotFound))),
+            "{path} as alice"
+        );
+        s.access = Access::from_rules(vec![rule("", Grants::anyone(Ops::READ))]).into();
+        let r = resolve_read(&s, &asker(bob()), path).await;
+        assert!(
+            matches!(r, Err(ReadError::Path(PathError::NotFound))),
+            "{path} with one rule"
+        );
+    }
+
+    /// Where every caller can read, `path` is just missing.
+    #[cfg(unix)]
+    async fn not_found_for_everyone(tmp: &TempDir, path: &str) {
+        let s = state(tmp);
+        for caller in [alice(), bob(), Caller::Anonymous] {
+            let r = resolve_read(&s, &asker(caller.clone()), path).await;
+            assert!(
+                matches!(r, Err(ReadError::Path(PathError::NotFound))),
+                "{path} {caller:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_past_a_file_under_a_closed_link_is_refused() {
+        let tmp = tree();
+        symlink(tmp.path().join("private"), tmp.path().join("pub/link")).unwrap();
+        refused_past_the_closed_link(&tmp, "/pub/link/s.txt/x").await;
+        not_found_for_everyone(&tmp, "/pub/p.txt/x").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_broken_link_under_a_closed_link_is_refused() {
+        let tmp = tree();
+        symlink(tmp.path().join("private"), tmp.path().join("pub/link")).unwrap();
+        symlink("gone", tmp.path().join("private/dangling")).unwrap();
+        symlink("gone", tmp.path().join("pub/dangling")).unwrap();
+        symlink("loop", tmp.path().join("private/loop")).unwrap();
+        refused_past_the_closed_link(&tmp, "/pub/link/dangling").await;
+        refused_past_the_closed_link(&tmp, "/pub/link/dangling/x").await;
+        refused_past_the_closed_link(&tmp, "/pub/link/loop").await;
+        refused_past_the_closed_link(&tmp, "/pub/link/loop/x").await;
+        not_found_for_everyone(&tmp, "/pub/dangling").await;
+        not_found_for_everyone(&tmp, "/pub/dangling/x").await;
+    }
+
     #[tokio::test]
     async fn a_missing_name_in_an_open_folder_is_not_found() {
         let tmp = tree();
@@ -667,11 +726,48 @@ mod tests {
         // A link out of the root.
         let out = fs::canonicalize(outside.path()).unwrap();
         assert!(child_readable(access, &bob, root, at_root, "l", Some(&out)));
-        // A folder outside the root: everything is readable.
+        // With no location for the folder or the entry there is nothing to judge.
         assert!(child_readable(access, &bob, root, None, "private", None));
         // A folder below the root.
         let in_pub = Some(Path::new("pub"));
         assert!(child_readable(access, &bob, root, in_pub, "p.txt", None));
+    }
+
+    #[test]
+    fn child_readable_judges_an_outside_folder_by_each_entry() {
+        let tmp = tree();
+        let outside = tempfile::tempdir().unwrap();
+        let mut s = state(&tmp);
+        let canon = |p: &str| fs::canonicalize(tmp.path().join(p)).unwrap();
+        let out = fs::canonicalize(outside.path()).unwrap();
+        // The folder holding the entries is outside the root: `real_parent` is `None`.
+        let shown = |s: &AppState, caller: &Caller, target: &Path| {
+            child_readable(&s.access, caller, &s.roots, None, "l", Some(target))
+        };
+        let to_private = canon("private");
+        let to_secret = canon("private/s.txt");
+        let to_pub = canon("pub");
+        let to_root = canon("");
+        for caller in [bob(), Caller::Anonymous] {
+            assert!(!shown(&s, &caller, &to_private), "{caller:?}");
+            assert!(!shown(&s, &caller, &to_secret), "{caller:?}");
+            assert!(shown(&s, &caller, &to_pub), "{caller:?}");
+            assert!(shown(&s, &caller, &out), "{caller:?}");
+        }
+        assert!(shown(&s, &alice(), &to_private));
+        assert!(shown(&s, &alice(), &to_secret));
+        // The served folder itself, listed in its parent, follows the rule of `/`.
+        assert!(shown(&s, &bob(), &to_root));
+        s.access = Access::from_rules(vec![
+            rule("", Grants::named("alice", Ops::ALL)),
+            rule("pub", Grants::anyone(Ops::READ)),
+        ])
+        .into();
+        assert!(!shown(&s, &bob(), &to_root));
+        assert!(shown(&s, &alice(), &to_root));
+        // One rule: nothing is filtered.
+        s.access = Access::from_rules(vec![rule("", Grants::anyone(Ops::READ))]).into();
+        assert!(shown(&s, &bob(), &to_private));
     }
 
     #[test]
