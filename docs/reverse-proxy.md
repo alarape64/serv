@@ -74,7 +74,7 @@ A proxy that already signs people in can tell serv who each one is, in a request
 
 ```sh
 serv -a 127.0.0.1 --auth-header X-Forwarded-User --trusted-proxy 127.0.0.1 \
-  --allowed-hosts files.example.com --config ~/.config/serv/serv.toml ~/share
+  --allowed-hosts files.example.com --max-upload 500M --config ~/.config/serv/serv.toml ~/share
 ```
 
 ```toml
@@ -122,7 +122,7 @@ location / {
     proxy_http_version 1.1;
     proxy_buffering off;
     proxy_request_buffering off;
-    client_max_body_size 0;
+    client_max_body_size 500m;          # matches --max-upload 500M
 }
 ```
 
