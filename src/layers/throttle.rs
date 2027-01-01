@@ -21,7 +21,7 @@ const ENTRY_TTL: Duration = Duration::from_secs(15 * 60);
 /// Maximum number of client keys retained per gate.
 const MAX_KEYS: usize = 16_384;
 /// Maximum number of distinct clients verifying or waiting to verify.
-const MAX_ACTIVE: usize = 1024;
+pub(super) const MAX_ACTIVE: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ClientKey {
