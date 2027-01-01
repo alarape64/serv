@@ -1,8 +1,9 @@
 //! Runtime configuration, built from the CLI with [`Config::from_args`] or for tests with
 //! [`Config::for_root`].
 
+use std::ffi::OsString;
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -926,24 +927,19 @@ impl Config {
 
     /// Where `file` would be served: the canonical root that holds it and the canonical path of
     /// the file, or `None` when it is outside every root. Paths are compared canonical, so
-    /// symlinks and `..` can't hide the file.
+    /// symlinks and `..` can't hide the file. The file need not exist yet.
     ///
-    /// With `--follow-external-symlinks` a symlink inside the folder that points at the file is
-    /// served too, so the file's own name is checked as well: only its folder is resolved, since
-    /// resolving the file itself would follow the link out of the folder.
+    /// With `--follow-external-symlinks` a symlink inside a served folder is served too, wherever
+    /// it leads. So a path that goes through one is refused as well, by where the link itself is.
+    /// That holds even when a `..` later climbs back out of the link, so the path returned need
+    /// not be one the file can be fetched by.
     fn served_path<'a>(&self, roots: &'a Roots, file: &Path) -> Option<(&'a Path, PathBuf)> {
-        let real = file.canonicalize().ok();
-        let link = self
-            .follow_external_symlinks
-            .then(|| {
-                let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
-                let dir = dir.unwrap_or(Path::new(".")).canonicalize().ok()?;
-                Some(dir.join(file.file_name()?))
-            })
-            .flatten();
-        [real, link]
-            .into_iter()
-            .flatten()
+        let FollowedPath { real, mut links } = follow_path(file)?;
+        if !self.follow_external_symlinks {
+            links.clear();
+        }
+        real.into_iter()
+            .chain(links)
             .find_map(|path| Some((roots.base_of(&path)?, path)))
     }
 
@@ -1380,8 +1376,9 @@ impl Config {
 
     /// Refuses a log file inside the served folder: any visitor could download it and read every
     /// client's address and username, and with `--live-reload` each line would trigger a reload
-    /// that writes another line. Paths are compared canonical. Nothing is created, so this is
-    /// safe to run twice. A log format of `off` never opens the file, so it is not checked.
+    /// that writes another line. See `served_path` for how the path is compared. Nothing is
+    /// created, so this is safe to run twice. A log format of `off` never opens the file, so it
+    /// is not checked.
     fn check_log_file(&self, roots: &Roots) -> Result<()> {
         let Some(file) = self.log_file.as_deref() else {
             return Ok(());
@@ -1389,10 +1386,7 @@ impl Config {
         if matches!(self.log_format()?, LogFormat::Off) {
             return Ok(());
         }
-        let Some(real) = resolve_for_log(file) else {
-            return Ok(());
-        };
-        let Some(root_abs) = roots.base_of(&real) else {
+        let Some((root_abs, real)) = self.served_path(roots, file) else {
             return Ok(());
         };
         // The single served file holds nothing but itself.
@@ -1486,29 +1480,73 @@ fn same_file_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(file_id(&a)? == file_id(&b)?)
 }
 
-/// Where a log file is, canonical: the file itself when it exists, else its canonical parent
-/// plus the file name. A symlink that dangles is followed to where opening it would create the
-/// file (a chain of them too, up to a limit), so a link outside the served folder can't hide a
-/// target inside it. `None` when that can't be resolved (a later open reports it).
-fn resolve_for_log(file: &Path) -> Option<PathBuf> {
-    const MAX_LINKS: usize = 40;
-    let mut file = file.to_path_buf();
-    for _ in 0..MAX_LINKS {
-        if let Ok(real) = file.canonicalize() {
-            return Some(real);
+/// Where a path leads, and the symlinks it goes through on the way.
+struct FollowedPath {
+    /// The canonical location of the file: the file itself when it exists, else its canonical
+    /// parent plus the file name. `None` for a file that is there but that no path names, such as
+    /// the pipe behind `<(...)`.
+    real: Option<PathBuf>,
+    /// One per symlink met, in order: where the link itself is (its canonical folder plus its
+    /// name), then the names of the path still to come. Those may hold a `..` that leaves the
+    /// link again.
+    links: Vec<PathBuf>,
+}
+
+/// Follows `file`, which need not exist yet. A symlink that dangles is followed to where opening
+/// it would create the file, so a link outside a served folder can't hide a target inside it.
+/// `None` when that can't be resolved (a later open reports it). Nothing is created.
+fn follow_path(file: &Path) -> Option<FollowedPath> {
+    let mut links = Vec::new();
+    let end = walk_links(file, &mut links);
+    let real = match file.canonicalize() {
+        Ok(real) => Some(real),
+        Err(_) => {
+            let end = end?;
+            let built = end.parent()?.canonicalize().ok()?.join(end.file_name()?);
+            // A file that is there while the built path isn't has no path to compare. Linux
+            // links `/dev/fd/N` to names like `pipe:[1234]` that don't exist.
+            (file.metadata().is_err() || built.symlink_metadata().is_ok()).then_some(built)
         }
-        let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
-        let dir = dir.unwrap_or(Path::new("."));
-        let is_link = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink());
-        if is_link {
-            // Opening creates the link's target, so that is the file to check.
-            let target = std::fs::read_link(&file).ok()?;
-            file = dir.join(target);
+    };
+    Some(FollowedPath { real, links })
+}
+
+/// Walks `file` one name at a time, as opening it would, and adds every symlink met to `links`
+/// (see [`FollowedPath::links`]). Returns the path with those links replaced by their targets,
+/// or `None` when the walk can't finish, as in a loop.
+fn walk_links(file: &Path, links: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    /// Puts the names of `path` on `todo`, a stack with the next name last. The flag marks a
+    /// root or a Windows prefix.
+    fn push_names(todo: &mut Vec<(OsString, bool)>, path: &Path) {
+        todo.extend(path.components().rev().map(|c| {
+            let anchor = matches!(c, Component::Prefix(_) | Component::RootDir);
+            (c.as_os_str().to_owned(), anchor)
+        }));
+    }
+
+    let mut todo = Vec::new();
+    push_names(&mut todo, &std::path::absolute(file).ok()?);
+    let mut at = PathBuf::new();
+    while let Some((name, anchor)) = todo.pop() {
+        // A root or a Windows prefix replaces `at`, so absolute targets need no special case.
+        let next = at.join(&name);
+        // Neither is tested for a link: Windows reads a bare `C:` as the current folder on that
+        // drive, which may be a junction or a symlink.
+        if anchor || !std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+            at = next;
             continue;
         }
-        return Some(dir.canonicalize().ok()?.join(file.file_name()?));
+        if links.len() == MAX_LINKS {
+            return None;
+        }
+        let mut link = at.canonicalize().ok()?.join(&name);
+        link.extend(todo.iter().rev().map(|(name, _)| name));
+        links.push(link);
+        // A relative target starts from `at`, the link's own folder.
+        push_names(&mut todo, &std::fs::read_link(&next).ok()?);
     }
-    None
+    Some(at)
 }
 
 /// Parses sizes like `500`, `500K`, `500M`, `2G`, `1T`, `1.5G`, `10MB`, `10MiB`.
