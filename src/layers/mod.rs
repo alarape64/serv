@@ -62,7 +62,7 @@ pub use log::{format_local, format_utc, log_line};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use tokio::time::Instant;
 
 use axum::Router;
 use axum::extract::Request;
@@ -531,7 +531,13 @@ impl Gate {
         let named = self.named(req)?;
         if let Some(authorization) = req.headers().get(header::AUTHORIZATION) {
             let key = Throttle::key_of(req);
-            let attempt = self.throttle.lock_client(&key).await;
+            let Some(attempt) = self.throttle.lock_client(key).await else {
+                return Err(crate::api::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sign_in_busy",
+                    "Too many sign-ins are in progress. Try again shortly.",
+                ));
+            };
             if let Err(remaining) = self.throttle.check(&key, Instant::now()) {
                 let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
                 let mut res = crate::api::error(
