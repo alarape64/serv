@@ -391,10 +391,14 @@ async fn a_folder_where_a_limited_caller_holds_rename_is_sandboxed() {
             rule("/", &[("alice", "read")]),
             rule("/inbox", &[("alice", "read"), ("bob", "rename")]),
         ],
-        |_| {},
+        |c| c.trusted_static_site = true,
     )
     .await;
     srv.write("inbox/x.html", b"<p>hi</p>");
+    srv.write("x.html", b"<p>trusted page</p>");
+    let trusted = get_as(&srv, "/x.html", Some(ALICE)).await;
+    assert_eq!(trusted.status(), 200);
+    assert_eq!(sandbox(&trusted), None);
     let r = get_as(&srv, "/inbox/x.html", Some(ALICE)).await;
     assert_eq!(r.status(), 200);
     assert_eq!(sandbox(&r), Some("sandbox"));

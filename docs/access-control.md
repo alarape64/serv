@@ -383,11 +383,11 @@ Rules decide who may do what through serv. They don't make a file safe to open.
 - Writable shares send potentially active raw documents with `Content-Security-Policy:
   sandbox`. That gives them an opaque origin and blocks script execution, including live
   reload. Regular images other than SVG, audio, video, fonts and PDFs keep their usual rendering.
-- Read-only sites and writable sites that opt into [trusted static-site mode](configuration.md#trusted-static-sites)
-  can serve pages normally. In trusted mode, the sandbox still applies where someone can
+- Read-only sites serve pages normally. Writable sites with uniform rights do the same
+  only after opting into [trusted static-site mode](configuration.md#trusted-static-sites).
+  With nonuniform rights, the sandbox still applies in trusted mode where someone can
   upload, edit or rename but holds fewer than all six operations there, or holds fewer rights
-  in any rule than someone who can open the page. That rule checks the URL path and real
-  location.
+  in any rule than someone who can open the page. serv checks the URL path and real location.
 - The policy covers raw file headers including `HEAD`, ranges and conditional requests. It
   also covers index pages, default extensions, precompressed responses, downloads, WebDAV
   reads, SPA and custom 404 pages, and ZIP entry responses. The file browser and HTML viewer
