@@ -387,8 +387,7 @@ pub struct ZipIndex {
 }
 
 impl ZipIndex {
-    fn parse(path: &Path) -> Result<ZipIndex, ArchiveError> {
-        let file = File::open(path)?;
+    fn parse(file: File) -> Result<ZipIndex, ArchiveError> {
         let len = file.metadata()?.len();
         let parse_budget = Arc::new(AtomicUsize::new(MAX_INDEX_BYTES));
         let mut reader = SharedFile {
@@ -734,12 +733,42 @@ struct CacheState {
     in_flight: HashMap<Key, watch::Receiver<Option<ParseResult>>>,
 }
 
+impl CacheState {
+    /// The cached index or refusal for `key`.
+    fn known(&mut self, key: &Key) -> Option<ParseResult> {
+        if let Some(hit) = self.indexes.get(key) {
+            return Some(Ok(Arc::clone(hit)));
+        }
+        self.refusals.get(key).map(|hit| Err(Arc::clone(hit)))
+    }
+}
+
+/// Opens the archive at the canonical path `path` and says which version of it that is.
+async fn open_stamped(path: &Path) -> Result<(File, Key), ArchiveError> {
+    let opened = crate::opened::file_async(path.to_path_buf())
+        .await
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidInput => ArchiveError::Invalid,
+            _ => ArchiveError::Io(e),
+        })?;
+    // The stamp and the parse both come from a handle, not from the name.
+    let key = Key {
+        path: path.to_path_buf(),
+        len: opened.meta.len(),
+        mtime: opened.meta.modified().ok(),
+    };
+    Ok((opened.file, key))
+}
+
 /// Parsed zip indexes and refusals, keyed by (canonical path, length, mtime).
 pub struct ZipCache {
     state: Mutex<CacheState>,
     permits: Arc<Semaphore>,
     #[cfg(test)]
     parse_count: AtomicUsize,
+    /// How many callers have started to wait for a parse.
+    #[cfg(test)]
+    waiting: AtomicUsize,
 }
 
 impl fmt::Debug for ZipCache {
@@ -759,28 +788,22 @@ impl ZipCache {
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PARSES)),
             #[cfg(test)]
             parse_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            waiting: AtomicUsize::new(0),
         }
     }
 
-    /// The parsed index of the archive at the canonical path `path`. Concurrent
-    /// callers with the same file stamp share one parse and its result.
+    /// The parsed index of the archive at the canonical path `path`. Concurrent callers with
+    /// the same file stamp share one parse and its result. No handle is held while waiting:
+    /// the archive is opened again when the parse's turn comes, and the index is that of the
+    /// file read then, even when it has changed since this call.
     pub async fn open(self: &Arc<Self>, path: &Path) -> ParseResult {
-        let meta = tokio::fs::metadata(path).await.map_err(ArchiveError::Io)?;
-        if !meta.is_file() {
-            return Err(Arc::new(ArchiveError::Invalid));
-        }
-        let key = Key {
-            path: path.to_path_buf(),
-            len: meta.len(),
-            mtime: meta.modified().ok(),
-        };
+        // Only for the stamp: the handle is dropped here.
+        let key = open_stamped(path).await?.1;
         let mut result = {
             let mut state = self.lock();
-            if let Some(hit) = state.indexes.get(&key) {
-                return Ok(Arc::clone(hit));
-            }
-            if let Some(hit) = state.refusals.get(&key) {
-                return Err(Arc::clone(hit));
+            if let Some(known) = state.known(&key) {
+                return known;
             }
             if let Some(in_flight) = state.in_flight.get(&key) {
                 in_flight.clone()
@@ -792,6 +815,8 @@ impl ZipCache {
                 rx
             }
         };
+        #[cfg(test)]
+        self.waiting.fetch_add(1, Relaxed);
         let result = result
             .wait_for(Option::is_some)
             .await
@@ -799,10 +824,37 @@ impl ZipCache {
         result.as_ref().unwrap().clone()
     }
 
-    async fn parse_and_cache(self: Arc<Self>, key: Key, tx: watch::Sender<Option<ParseResult>>) {
-        let result = self.parse(&key.path).await.map(Arc::new).map_err(Arc::new);
+    /// Runs the parse that callers with the stamp `queued` are waiting for.
+    async fn parse_and_cache(self: Arc<Self>, queued: Key, tx: watch::Sender<Option<ParseResult>>) {
+        let result = self.parse(&queued).await;
+        self.lock().in_flight.remove(&queued);
+        tx.send_replace(Some(result));
+    }
+
+    /// Waits for a permit, then opens the archive and parses it. What comes of it is cached
+    /// under the stamp of the file that was opened, which is not `queued` when the archive
+    /// changed in the meantime.
+    async fn parse(&self, queued: &Key) -> ParseResult {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| ArchiveError::Invalid)?;
+        let (file, key) = open_stamped(&queued.path).await?;
+        if key != *queued
+            && let Some(known) = self.lock().known(&key)
+        {
+            return known;
+        }
+        #[cfg(test)]
+        self.parse_count.fetch_add(1, Relaxed);
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            ZipIndex::parse(file)
+        })
+        .await
+        .map_err(|e| ArchiveError::Io(io::Error::other(e)))?;
+        let result = result.map(Arc::new).map_err(Arc::new);
         let mut state = self.lock();
-        state.in_flight.remove(&key);
         match &result {
             Ok(index) => {
                 state.indexes.put(key, Arc::clone(index));
@@ -814,23 +866,7 @@ impl ZipCache {
             }
             Err(_) => {}
         }
-        tx.send_replace(Some(result));
-    }
-
-    async fn parse(&self, path: &Path) -> Result<ZipIndex, ArchiveError> {
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .map_err(|_| ArchiveError::Invalid)?;
-        let path = path.to_path_buf();
-        #[cfg(test)]
-        self.parse_count.fetch_add(1, Relaxed);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            ZipIndex::parse(&path)
-        })
-        .await
-        .map_err(|e| ArchiveError::Io(io::Error::other(e)))?
+        result
     }
 
     /// How many parsed indexes are cached.
@@ -918,7 +954,10 @@ mod tests {
             "a".repeat(MAX_NAME_BYTES),
         ] {
             write_zip(&path, &name);
-            assert_eq!(ZipIndex::parse(&path).unwrap().len(), 1);
+            assert_eq!(
+                ZipIndex::parse(File::open(&path).unwrap()).unwrap().len(),
+                1
+            );
         }
         for name in [
             vec!["a"; MAX_NAME_SEGMENTS + 1].join("/"),
@@ -926,7 +965,7 @@ mod tests {
         ] {
             write_zip(&path, &name);
             assert!(matches!(
-                ZipIndex::parse(&path),
+                ZipIndex::parse(File::open(&path).unwrap()),
                 Err(ArchiveError::EntryNameTooLarge)
             ));
         }
@@ -950,7 +989,10 @@ mod tests {
         let mut bytes = zip.finish().unwrap().into_inner();
         assert!(bytes.len() < MAX_INDEX_BYTES);
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(ZipIndex::parse(&path).unwrap().len(), 280);
+        assert_eq!(
+            ZipIndex::parse(File::open(&path).unwrap()).unwrap().len(),
+            280
+        );
 
         // Replace the ASCII comments with CP437 box-drawing characters. ZIP
         // keeps these original bytes plus three UTF-8 bytes per character.
@@ -966,7 +1008,7 @@ mod tests {
         }
         std::fs::write(&path, bytes).unwrap();
         assert!(matches!(
-            ZipIndex::parse(&path),
+            ZipIndex::parse(File::open(&path).unwrap()),
             Err(ArchiveError::IndexTooLarge)
         ));
     }
@@ -993,7 +1035,7 @@ mod tests {
         zip.finish().unwrap().into_inner().unwrap();
 
         PARSE_ALLOCATIONS.set(Some((0, 0)));
-        let result = ZipIndex::parse(&path);
+        let result = ZipIndex::parse(File::open(&path).unwrap());
         let (_, peak) = PARSE_ALLOCATIONS.take().unwrap();
         assert!(matches!(result, Err(ArchiveError::IndexTooLarge)));
         assert!(
@@ -1090,7 +1132,7 @@ mod tests {
     #[tokio::test]
     async fn shares_and_caches_refused_archive_parses() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("refused.zip");
+        let path = dir.path().canonicalize().unwrap().join("refused.zip");
         write_zip(&path, &"a".repeat(MAX_NAME_BYTES + 1));
         let cache = Arc::new(ZipCache::new(&Config::for_root(dir.path())));
 
@@ -1106,6 +1148,90 @@ mod tests {
         write_zip(&path, "ok.txt");
         assert_eq!(cache.open(&path).await.unwrap().len(), 1);
         assert_eq!(cache.parse_count.load(Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_parse_holds_no_handle_and_caches_what_it_read_under_its_own_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let path = base.join("a.zip");
+        write_zip(&path, "old.txt");
+        let cache = Arc::new(ZipCache::new(&Config::for_root(&base)));
+        let permits = u32::try_from(MAX_CONCURRENT_PARSES).unwrap();
+        let held = cache.permits.acquire_many(permits).await.unwrap();
+
+        // One caller starts the parse and the other joins it.
+        let mut first = Box::pin(cache.open(&path));
+        let mut second = Box::pin(cache.open(&path));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while cache.waiting.load(Relaxed) < 2 {
+                if cache.waiting.load(Relaxed) == 0 {
+                    assert!(futures_util::poll!(&mut first).is_pending());
+                } else {
+                    assert!(futures_util::poll!(&mut second).is_pending());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the callers never waited");
+        assert_eq!(cache.lock().in_flight.len(), 1);
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::opened::hook::open_handles(&path), 0);
+        let queued = open_stamped(&path).await.unwrap().1;
+
+        write_zip(&path, "a-longer-name.txt");
+        let reopened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&reopened);
+        crate::opened::hook::before_open(&path, move || flag.store(true, Relaxed));
+        assert!(!reopened.load(Relaxed));
+        drop(held);
+        for result in [first.await, second.await] {
+            let Ok(index) = result else {
+                panic!("not parsed");
+            };
+            assert_eq!(index.list("").unwrap()[0].name, "a-longer-name.txt");
+        }
+        assert!(reopened.load(Relaxed), "not opened again");
+
+        let now = open_stamped(&path).await.unwrap().1;
+        assert_ne!(now, queued);
+        let state = cache.lock();
+        assert!(state.indexes.contains(&now));
+        assert!(!state.indexes.contains(&queued));
+        assert!(state.in_flight.is_empty());
+        assert_eq!(cache.parse_count.load(Relaxed), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_zip_whose_folder_became_a_link_is_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (folder, outside) = (base.join("in"), base.join("outside"));
+        for (dir, name) in [(&folder, "checked.txt"), (&outside, "other.txt")] {
+            std::fs::create_dir(dir).unwrap();
+            write_zip(&dir.join("a.zip"), name);
+        }
+        let path = folder.join("a.zip");
+        let cache = Arc::new(ZipCache::new(&Config::for_root(&base)));
+        let aside = base.join("aside");
+        crate::opened::hook::before_open(&path, move || {
+            std::fs::rename(&folder, aside).unwrap();
+            std::os::unix::fs::symlink(&outside, &folder).unwrap();
+        });
+
+        let Err(err) = cache.open(&path).await else {
+            panic!("opened");
+        };
+        assert!(
+            matches!(err.as_ref(), ArchiveError::Io(e) if e.kind() == io::ErrorKind::NotFound),
+            "{err}"
+        );
+        assert_eq!(cache.cached(), 0);
+        assert_eq!(cache.parse_count.load(Relaxed), 0);
+        // The swap did happen: by name, the path now leads to the other zip.
+        assert!(ZipIndex::parse(File::open(&path).unwrap()).is_ok());
     }
 
     #[test]

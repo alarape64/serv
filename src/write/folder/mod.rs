@@ -1,4 +1,4 @@
-//! Folder handles for writes.
+//! Folder handles for writes, and the ones behind [`crate::opened`]'s read opens.
 //!
 //! A [`Folder`] is the folder a write acts in. On Unix it is a descriptor reached from `/`
 //! without following any symlink, so work done through it cannot be redirected by a component
@@ -10,6 +10,7 @@
 //! same shape on every OS.
 
 use std::fs;
+use std::time::SystemTime;
 
 #[cfg(unix)]
 mod unix;
@@ -22,6 +23,8 @@ pub(crate) use unix::Folder;
 mod other;
 #[cfg(not(unix))]
 pub(crate) use other::Folder;
+#[cfg(windows)]
+pub(crate) use other::final_path;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +39,14 @@ pub(crate) enum Kind {
     Dir,
     Symlink,
     Other,
+}
+
+/// The time and mode of a folder, which a folder download stores for it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirStat {
+    pub(crate) modified: Option<SystemTime>,
+    /// The Unix `st_mode`; 0 elsewhere.
+    pub(crate) mode: u32,
 }
 
 /// What `lstat` says about an entry: the kind, size and identity, without the
