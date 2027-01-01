@@ -4,8 +4,51 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Resolves a configured cache path without creating its missing directories. An existing
+/// symlink with a missing target still supplies a destination that can be reserved at startup.
+pub(crate) fn location(path: &Path) -> io::Result<PathBuf> {
+    const MAX_CACHE_SYMLINKS: usize = 40;
+
+    let mut path = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut links = 0;
+    loop {
+        match fs::canonicalize(&path) {
+            Ok(mut real) => {
+                real.extend(missing.into_iter().rev());
+                return Ok(real);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A trailing separator makes symlink_metadata follow the final symlink.
+                #[cfg(unix)]
+                if let Some(name) = path.file_name() {
+                    path = path.with_file_name(name);
+                }
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        if links == MAX_CACHE_SYMLINKS {
+                            return Err(io::Error::other("too many symlinks in cache path"));
+                        }
+                        let target = fs::read_link(&path)?;
+                        path.pop();
+                        path.push(target);
+                        links += 1;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        let name = path.file_name().ok_or(error)?;
+                        missing.push(name.to_os_string());
+                        path.pop();
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 struct Entry {
     name: OsString,
@@ -174,6 +217,22 @@ impl CacheDir {
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn eviction_refuses_a_symlink_at_the_cache_subdirectory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let elsewhere = base.join("elsewhere");
+        let image = elsewhere.join("0123456789abcdef.png");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(&image, b"unrelated").unwrap();
+        let cache = base.join("thumbs");
+        std::os::unix::fs::symlink(&elsewhere, &cache).unwrap();
+
+        assert_eq!(prune(&cache, 0).unwrap(), 0);
+        assert_eq!(fs::read(image).unwrap(), b"unrelated");
+    }
 
     #[test]
     fn eviction_stays_with_the_directory_it_scanned() {
