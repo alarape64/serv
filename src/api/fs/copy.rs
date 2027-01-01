@@ -122,6 +122,8 @@ async fn run(s: &AppState, req: Request, limits: Limits) -> Result<Response, Res
         ctx: ctx(s, asker.caller.clone()),
         src: Source {
             is_dir: resolved.is_dir(),
+            #[cfg(unix)]
+            stat: Some((&resolved.meta).into()),
             fs: resolved.fs_path,
             real,
             asked,

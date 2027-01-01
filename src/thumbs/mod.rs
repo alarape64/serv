@@ -28,6 +28,8 @@ use crate::media::{FFMPEG_AUDIO_INPUT_GUARD, FFMPEG_INPUT_GUARD, ToolInput};
 use crate::opened::Opened;
 use crate::safe_path::Resolved;
 
+mod cache;
+
 /// The thumbnail edge lengths a client may ask for.
 pub const SIZES: [u32; 3] = [128, 256, 512];
 
@@ -449,7 +451,7 @@ impl Thumbs {
                 let usage = Arc::clone(&usage);
                 tokio::task::spawn_blocking(move || {
                     let mut state = usage.lock().unwrap();
-                    state.bytes = match prune_cache(&dir, cap) {
+                    state.bytes = match cache::prune(&dir, cap) {
                         Ok(total) => Some(total),
                         Err(err) => {
                             tracing::warn!(path = %dir.display(), "could not scan thumbnail cache: {err}");
@@ -463,71 +465,6 @@ impl Thumbs {
         })
         .await?
     }
-}
-
-/// Measures the cache and, above the cap, evicts the oldest entries down to 80%.
-fn prune_cache(dir: &Path, cap: u64) -> io::Result<u64> {
-    match fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Ok(0),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    }
-    let mut entries = Vec::new();
-    let mut total = 0_u64;
-    for entry in fs::read_dir(dir)? {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        if !entry.file_name().to_str().is_some_and(is_cache_filename) {
-            continue;
-        }
-        // DirEntry::metadata does not follow symlinks.
-        let metadata = match entry.metadata() {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => continue,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        total = total.saturating_add(metadata.len());
-        entries.push((
-            metadata.modified().unwrap_or(UNIX_EPOCH),
-            entry.path(),
-            metadata.len(),
-        ));
-    }
-    if total > cap {
-        let target = cap - cap.div_ceil(5);
-        entries.sort_unstable();
-        for (_, path, len) in entries {
-            if total <= target {
-                break;
-            }
-            let removed = match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => fs::remove_file(&path),
-                Ok(_) => Ok(()),
-                Err(err) => Err(err),
-            };
-            match removed {
-                Err(err) if err.kind() != io::ErrorKind::NotFound => {
-                    tracing::warn!(path = %path.display(), "could not evict thumbnail: {err}");
-                }
-                _ => total = total.saturating_sub(len),
-            }
-        }
-    }
-    Ok(total)
-}
-
-fn is_cache_filename(name: &str) -> bool {
-    let Some((key, ext)) = name.split_once('.') else {
-        return false;
-    };
-    matches!(ext, "jpg" | "png")
-        && key.len() == 16
-        && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `src` with the stamp of the file as just opened again, and that file. `None` when it can no

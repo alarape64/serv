@@ -21,7 +21,7 @@ use crate::livereload::Reload;
 use crate::media::Media;
 use crate::names::{self, NameFilter};
 use crate::roots::{Mount, Roots};
-use crate::safe_path::{self, ResolveOpts};
+use crate::safe_path::ResolveOpts;
 use crate::search::Search;
 use crate::thumbs::Thumbs;
 use crate::write::{Partials, TargetLocks};
@@ -83,15 +83,10 @@ impl AppState {
                 Ok(cache) => {
                     for mount in roots.mounts() {
                         let canon = &mount.root.canon;
-                        if let Some(real) = mount.root.rel_of(&cache) {
-                            let case_modes = cache_case_modes(canon, real);
+                        if let Some(real) = cache_relative_to(canon, &cache) {
+                            let case_modes = cache_case_modes(canon, &real);
                             let name = name_of(mount);
-                            names.hide_cache(
-                                real.to_path_buf(),
-                                name.as_deref(),
-                                canon,
-                                case_modes,
-                            );
+                            names.hide_cache(real, name.as_deref(), canon, case_modes);
                         }
                     }
                     // Keep using the resolved location if the configured link changes later.
@@ -107,11 +102,11 @@ impl AppState {
         let thumbs = Arc::new(Thumbs::new(&config));
         // The thumbnail subdirectory can itself be a symlink into the served tree.
         if roots.file().is_none()
-            && let Ok(cache) = std::path::absolute(thumbs.dir())
+            && let Ok(cache) = cache_location(thumbs.dir())
         {
             for mount in roots.mounts() {
                 let canon = &mount.root.canon;
-                if let Ok(real) = safe_path::real_of_new(&mount.root, &cache)
+                if let Some(real) = cache_relative_to(canon, &cache)
                     && !names.hides_path(canon, &canon.join(&real))
                 {
                     let case_modes = cache_case_modes(canon, &real);
@@ -227,6 +222,43 @@ fn cache_location(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Canonicalization can retain different spellings for the same directory. Check the
+/// existing ancestors by identity when the spelling differs, including for a future cache.
+fn cache_relative_to(root: &Path, cache: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = cache.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    let same_dir = directory_identity(root).ok()?;
+    let ancestor = cache
+        .ancestors()
+        .find(|path| directory_identity(path).is_ok_and(|id| id == same_dir))?;
+    cache.strip_prefix(ancestor).ok().map(Path::to_path_buf)
+}
+
+#[cfg(unix)]
+fn directory_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = fs::metadata(path)?;
+    if !meta.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn directory_identity(path: &Path) -> io::Result<same_file::Handle> {
+    if !fs::metadata(path)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    same_file::Handle::from_path(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn directory_identity(_: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Record the lookup mode of each enclosing directory. Missing directories inherit the
 /// lookup mode of the deepest existing directory.
 fn cache_case_modes(root: &Path, real: &Path) -> Vec<bool> {
@@ -317,5 +349,36 @@ fn alternate_case_resolves(path: &Path) -> Option<bool> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn an_equivalent_existing_ancestor_supplies_the_missing_cache_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Share");
+        let alias = tmp.path().join("alternate");
+        fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        // Exercise the identity fallback even where canonicalize removes every alias.
+        let cache = alias.join("missing/thumbs");
+        assert_eq!(
+            cache_relative_to(&root, &cache),
+            Some("missing/thumbs".into())
+        );
+        fs::create_dir_all(&cache).unwrap();
+        assert_eq!(
+            cache_relative_to(&root, &cache),
+            Some("missing/thumbs".into())
+        );
+        let other = tmp.path().join("share2");
+        fs::create_dir(&other).unwrap();
+        assert_eq!(
+            cache_relative_to(&root, &other.join("missing/thumbs")),
+            None
+        );
     }
 }
