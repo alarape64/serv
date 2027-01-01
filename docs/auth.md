@@ -303,7 +303,8 @@ A name that is taken answers 409, so a visitor can learn that a name exists. Wit
 
 ## Limits of the rules
 
-- **Uploaded pages are sandboxed where a limited caller can upload or edit.** In a folder where some caller holds `upload` or `edit` without holding everything (or while someone who can open the page holds more somewhere else), raw files that can run script as a page (HTML, SVG and the like) are sent with `Content-Security-Policy: sandbox`. Scripts in those pages don't run, which includes the live-reload script. Images, audio, video, fonts and PDF are left alone, and so is a setup where every caller has the same rights, such as `--allow-upload` with no users. This keeps a planted page from acting with a signed-in visitor's login.
+- **Writable shares sandbox raw pages by default.** HTML, SVG and other potentially active raw documents receive `Content-Security-Policy: sandbox`. That blocks their scripts and gives the documents an isolated origin, protecting the file browser's saved upload state even for anonymous uploads. Inline images other than SVG, media, fonts and PDFs keep their regular rendering.
+- **Limited writers keep the stricter sandbox.** With [`--trusted-static-site`](configuration.md#trusted-static-sites), the access rules still sandbox a page where a caller can upload, edit or rename with limited rights, including when someone who can open it holds more rights elsewhere. serv checks both the URL path and its real location.
 - **Rules cover serv, not the disk.** Rules decide who may do what through serv. Hard links, and the targets of symlinks that `--follow-external-symlinks` lets out of every served folder, aren't checked.
 
 ## Keeping passwords safe
